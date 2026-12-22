@@ -1,123 +1,62 @@
-# AI Mentor — LeetCode Chrome Extension
+# LeetAI — Coding Mentor & Interview Prep
 
-A Chrome Extension that injects an **"AI Mentor"** dropdown on LeetCode problem pages, providing structured AI-powered assistance using **Groq API (llama-3.3-70b-versatile)** — without ever giving away the solution.
+**LeetAI** is a Manifest V3 Chrome extension that adds a collapsible, resizable AI coding mentor sidebar to LeetCode problem pages — with a charcoal & golden-orange (`#FFA116`) theme, isolated Shadow DOM styling, persistent practice timers, mock interviews, and real progress tracking.
 
----
-
-## ✨ Features
-
-### 💡 Get Hint
-- Reads problem title, description & constraints from DOM
-- Identifies Brute Force, Better, and Optimal approaches
-- Suggests relevant topics (Sliding Window, DP, Graphs, etc.)
-- Gives time & space complexity hints
-
-### 🔍 Next Line
-- Reads your current code from the editor
-- Gives a hint for what the next line should do
-- Includes a small code snippet hint (e.g. `mpp.find(rem)`)
-- Never gives the full line — just nudges you forward
-
-### 📊 Analyze Code
-- Analyzes your submitted or in-progress code
-- Identifies which approach you used (Brute/Better/Optimal)
-- Points out specific inefficiencies with alternatives
-- Works on partial/incomplete code too
-
-### 📋 Copy with Main
-- Reads your solution code from the editor
-- Generates a complete C++ file with `#include <bits/stdc++.h>`, proper `int main()`, sample test cases & expected output
-- Copies to clipboard — paste directly in VS Code
+> **Branch note:** The original v1 extension is preserved untouched on `main`. LeetAI v2+ lives on `leetai-v2`.
 
 ---
 
-## 🛠️ Tech Stack
+## Simple Setup
 
-- JavaScript (Vanilla)
-- HTML & CSS
-- Chrome Extension APIs (Manifest V3)
-- Groq API (`llama-3.3-70b-versatile`)
-- DOM Manipulation
-- Fetch API + async/await
-- Prompt Engineering
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select this repository folder.
+3. Open any LeetCode problem page (e.g., `https://leetcode.com/problems/two-sum/`).
+4. Click the glowing **LeetAI** button (bottom right) or the toolbar icon.
+5. Open **Settings → API Connections**, paste a free **Google Gemini** and/or **Groq** API key (or optionally **OpenAI** with explicit paid API consent), and click **Save & Connect**.
 
----
-
-## 📁 Project Structure
-
-```
-LeetCode-AI-Hint-Extension/
-├── manifest.json          # Extension config (Manifest V3)
-├── content.js             # Injected into LeetCode pages
-├── content.css            # Dark theme styles
-├── prompt.js              # Prompt engineering (4 prompts)
-├── config.js              # API key (NOT pushed to GitHub)
-├── config.example.js      # API key template
-├── popup.html             # Extension popup UI
-├── popup.js               # Popup logic
-├── popup.css              # Popup styles
-└── README.md
-```
+LeetAI validates your keys automatically and handles everything else behind the scenes — no model names, routing dropdowns, or fallback toggles required.
 
 ---
 
-## 🚀 Setup & Installation
+## How Automatic Routing Works (Internal)
 
-### 1. Clone the repo
+LeetAI maintains a centralized, deterministic routing registry in [shared/constants.js](shared/constants.js) and [shared/model-router.js](shared/model-router.js) — **never** spending an extra LLM call just to pick a model:
+
+- **One provider configured:** automatically routes all tasks through that provider's best suitable models.
+- **Both Gemini & Groq configured:** automatically routes hints, debugging, chat, and interviews to Gemini; code reviews and Copy with Main to Groq `openai/gpt-oss-120b`; fast next steps to Groq `openai/gpt-oss-20b`; test case generation to Groq `qwen/qwen3.8-27b`.
+- **Optional OpenAI (paid):** strictly excluded unless a key is saved **and** you explicitly check the paid API consent box in Settings.
+- **Automatic fallback & cooldowns:** temporarily skips unavailable or repeatedly failing models and falls back seamlessly to the next healthy configured option.
+- **Zero-re-entry migration:** existing API keys from older settings schemas (and optional local gitignored `config.js`) migrate automatically.
+
+---
+
+## Mentor Features
+
+- **Progressive Hints (1–4)** — Reveals one level at a time (Observation → Direction → DS/Algorithm → Implementation guidance).
+- **Next Step** — Inspects your code and gives 1–3 concise sentences for the immediate next logical step.
+- **Analyze Code** — Checks correctness, edge cases, exact Time & Space complexity; distinguishes *incomplete* vs *incorrect*; honestly confirms optimal code.
+- **Smart Debugger** — Prefills visible LeetCode errors/failed test cases (or accepts manual paste); explains root cause without claiming code execution.
+- **Test Case Generator** — Diverse constraint-grounded test cases with purpose and `[Unverified]` flags when uncertain.
+- **Copy with Main** — Preserves your existing C++ algorithm, adds headers/helpers/`int main()`, strips Markdown fences, copies to clipboard.
+- **Context-aware Chat** — Problem-specific history, concise default, prompt-injection data boundaries.
+- **Practice Modes & Timers** — Learning, Timed Practice, Interview Mode, Independent Mode, auto-detected difficulty timers (15m/30m/45m), persistent timestamps & timeout notifications.
+- **Progress Tracking** — Real session stats, streak, filters, JSON export, and confirm-protected clear.
+
+---
+
+## Running Tests & Live Benchmark
+
 ```bash
-git clone https://github.com/Sunaina55/LeetCode-AI-Hint-Extension.git
-cd LeetCode-AI-Hint-Extension
-```
+# Automated unit tests
+node --test tests/core.test.js tests/phase2.test.js
 
-### 2. Get your Groq API Key
-- Go to [console.groq.com](https://console.groq.com)
-- Sign up and create a free API key (~14,400 requests/day free)
-
-### 3. Create `config.js`
-Create a file named `config.js` in the project folder:
-```javascript
-const GROQ_API_KEY = "your_groq_api_key_here"
-```
-
-> ⚠️ `config.js` is in `.gitignore` — it will NOT be pushed to GitHub.
-
-### 4. Load Extension in Chrome
-1. Open Chrome → go to `chrome://extensions`
-2. Enable **Developer Mode** (top right toggle)
-3. Click **Load unpacked**
-4. Select the project folder
-
-### 5. Use it!
-- Go to any LeetCode problem page
-- Click **🤖 AI Mentor** button (bottom right)
-- Choose from 4 options!
-
----
-
-## 💡 How It Works
-
-```
-User clicks AI Mentor
-        ↓
-Dropdown opens (4 options)
-        ↓
-Content script reads DOM
-(title + description + editor code)
-        ↓
-Groq API called with custom prompt
-        ↓
-Response shown in hint box
+# Live Easy/Medium/Hard benchmark (reads env vars or local gitignored config.js)
+node scripts/benchmark.js
 ```
 
 ---
 
-## ⚠️ Important Notes
-
-- `config.js` is NOT included — create it yourself with your Groq key
-- Works on any LeetCode problem page
-- Supports all languages (C++, Python, Java, etc.) for hints
-- Copy with Main generates C++ only
-- Not affiliated with LeetCode
-
----
-
+## Notes
+- LeetAI does not automate LeetCode submissions.
+- Never commit `config.js` with real API keys.
+- Not affiliated with or endorsed by LeetCode.

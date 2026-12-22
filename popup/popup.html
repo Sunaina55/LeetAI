@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeetAI</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="../icons/icon32.png" alt="LeetAI icon" width="26" height="26" />
+      <div>
+        <div class="brand-name">LeetAI</div>
+        <div class="brand-sub">AI Coding Mentor</div>
+      </div>
+    </div>
+    <span class="api-pill" id="api-status">Checking...</span>
+  </header>
+
+  <main id="content">
+    <section class="card" id="page-card">
+      <div class="card-label">Current Page</div>
+      <div class="problem-title" id="problem-title">Checking active tab...</div>
+      <div class="meta-row" id="problem-meta"></div>
+    </section>
+
+    <section class="card hidden" id="timer-card">
+      <div class="timer-row">
+        <div>
+          <div class="card-label">Session Timer</div>
+          <div class="timer-val" id="timer-val">00:00</div>
+        </div>
+        <span class="badge" id="timer-state">Ready</span>
+      </div>
+    </section>
+
+    <section class="stats-row" id="stats-row">
+      <div class="stat">
+        <div class="stat-val" id="stat-solved">0</div>
+        <div class="stat-lbl">Completed</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="stat-streak">0d</div>
+        <div class="stat-lbl">Streak</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="stat-time">0m</div>
+        <div class="stat-lbl">Practiced</div>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary" id="btn-toggle-sidebar">Open LeetAI Sidebar</button>
+      <button type="button" class="btn hidden" id="btn-start-interview">Start Interview</button>
+      <div class="btn-split">
+        <button type="button" class="btn" id="btn-open-practice">Practice</button>
+        <button type="button" class="btn" id="btn-open-settings">Settings</button>
+      </div>
+      <button type="button" class="btn hidden" id="btn-open-leetcode">Go to LeetCode Problems</button>
+    </div>
+
+    <div class="status-msg hidden" id="status-msg" role="status"></div>
+  </main>
+
+  <script src="../shared/constants.js"></script>
+  <script src="../shared/storage.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
