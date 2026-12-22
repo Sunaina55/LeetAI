@@ -143,6 +143,7 @@
     if (stream && ct.includes("text/event-stream") && response.body) {
       const thinkFilter = errors.createThinkFilter();
       let fullText = "";
+      let finishReason = "";
       let usage = null;
       try {
         await errors.consumeSSEStream(
@@ -154,7 +155,8 @@
             } catch (_) {
               return;
             }
-            const { text } = extractGeminiText(chunk, true);
+            const { text, finishReason: chunkFinish } = extractGeminiText(chunk, true);
+            if (chunkFinish) finishReason = chunkFinish;
             if (text) {
               const filtered = thinkFilter.push(text);
               if (filtered) {
@@ -214,6 +216,8 @@
         provider: PROVIDER_ID,
         providerLabel: PROVIDER_LABEL,
         model: cleanModel,
+        finishReason,
+        truncated: finishReason === "MAX_TOKENS",
         usage,
       };
     }
@@ -257,6 +261,8 @@
       provider: PROVIDER_ID,
       providerLabel: PROVIDER_LABEL,
       model: cleanModel,
+      finishReason,
+      truncated: finishReason === "MAX_TOKENS",
       usage,
     };
   }

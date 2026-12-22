@@ -35,16 +35,38 @@
     }
   }
 
-  function getStrictnessRule(strictness) {
-    switch (strictness) {
+  function getPersonaRule(persona) {
+    switch (persona) {
+      case "friendly":
       case "supportive":
-        return "Interviewer strictness: SUPPORTIVE. Warm, encouraging, offers gentle nudges when stuck.";
+        return "Interviewer persona: FRIENDLY. Warm, encouraging, conversational; offer light nudges when the candidate is genuinely stuck without spoiling the solution.";
       case "strict":
-        return "Interviewer strictness: STRICT FAANG. High bar — probe assumptions, invariants, edge cases, and exact Big-O proofs; minimal hints.";
+        return "Interviewer persona: STRICT. High-bar SDE interviewer — directly challenge vague assumptions, edge-case gaps, and sloppy complexity claims; minimal hints.";
+      case "realistic":
+      case "balanced":
       default:
-        return "Interviewer strictness: BALANCED. Realistic mid-to-senior coding interview — fair, probing, concise.";
+        return "Interviewer persona: REALISTIC. Fair, sharp, conversational mid-to-senior SDE interviewer — probe reasoning, trade-offs, and invariants.";
     }
   }
+
+  const INTERVIEW_STAGE_GUIDANCE = {
+    introduction:
+      "Internal context: opening the interview. Greet briefly, confirm the problem and language, and ask one inviting question.",
+    clarification:
+      "Internal context: clarifying requirements or edge cases. Answer questions directly from the problem statement without spoiling the solution.",
+    approach:
+      "Internal context: discussing approach. Evaluate reasoning honestly, challenge flawed assumptions or inefficiency, and follow the candidate's lead naturally.",
+    complexity:
+      "Internal context: discussing time/space complexity and trade-offs. Never state the complexity right before asking the candidate for it.",
+    coding:
+      "Internal context: coding phase. Respond concisely to what the candidate shared or their submitted code snapshot; ask one focused question without dumping code.",
+    debugging:
+      "Internal context: debugging or edge-case analysis. Ask for a targeted dry run or point out a concrete assumption to verify.",
+    explanation:
+      "Internal context: final walkthrough and trade-offs. Probe clarity, invariants, or one concise follow-up.",
+    feedback:
+      "Internal context: delivering final evidence-based feedback only.",
+  };
 
   function buildDataBlock(tag, text) {
     const safe = String(text || "").replace(new RegExp(`</${tag}>`, "gi"), `[/${tag}]`);
@@ -313,39 +335,80 @@ Rules:
     return messages;
   }
 
-  function buildInterviewMessages(ctx, settings, history, userMessage, isStart) {
-    const strictness = settings?.interviewerStrictness || "balanced";
-    const system = `You are a senior software engineer conducting a live technical coding interview for a LeetCode problem.
-${SAFETY_RULE}
-${PLAIN_FORMAT_RULE}
-${getStrictnessRule(strictness)}
-Preferred language: ${settings?.preferredLanguage || "C++"}.
+  function buildInterviewMessages(ctx, settings, history, userMessage, isStart, meta) {
+    const m = meta || {};
+    const persona =
+      m.persona ||
+      (settings && settings.interview && settings.interview.persona) ||
+      settings?.interviewerStrictness ||
+      "realistic";
+    const stage = m.stage || "introduction";
+    const stageGuide =
+      INTERVIEW_STAGE_GUIDANCE[stage] || INTERVIEW_STAGE_GUIDANCE.approach;
+    const lang = m.language || ctx.language || settings?.preferredLanguage || "C++";
+    const elapsedMin = m.elapsedMs ? (m.elapsedMs / 60000).toFixed(1) : null;
+    const durationMin = m.durationMs ? Math.round(m.durationMs / 60000) : null;
+    const timeNote =
+      elapsedMin && durationMin
+        ? `Session clock: ${elapsedMin} min elapsed of ${durationMin} min.`
+        : "";
+    const codeChangeNote = m.codeChangeSummary
+      ? `Code status: ${m.codeChangeSummary}`
+      : "";
+    const reviewNote = m.reviewRequested
+      ? "The candidate explicitly asked you to review their current code snapshot in <user_code>."
+      : "";
+    const resumeNote = m.isResume
+      ? "RESUME CONTEXT: The candidate just resumed this paused interview. Do NOT repeat the introduction or previously answered questions — continue naturally from the last incomplete point."
+      : "";
+    const partialCodeNote = m.isCodePartial
+      ? "CODE NOTE: Editor extraction may be partial (scrolled/virtualized) — do not criticize missing braces or boilerplate."
+      : "";
 
-Rules:
-- Stay in character as the interviewer. Ask one focused question or follow-up per turn — keep turns concise.
-- Never dump the full solution.
-- Probe clarifying questions, brute-force vs optimal trade-offs, invariants, edge cases, and exact Time/Space complexity.
-- Never claim to have executed code.
-- If asked to wrap up & score, output a concise rubric: Communication, Problem Solving, Code Quality, Complexity Analysis, and Overall Recommendation (Strong Hire / Hire / Lean Hire / Needs Practice).`;
+    const system = `You are a real senior SDE conducting a natural, turn-based technical coding interview.
+${SAFETY_RULE}
+${getPersonaRule(persona)}
+${stageGuide}
+Language: ${lang}. ${timeNote}
+
+Natural interview & cross-questioning rules:
+- Keep every reply SHORT, natural, and conversational (2–4 concise sentences, no Markdown walls or headings).
+- Ask **ONLY ONE** relevant question at the end of your turn.
+- NEVER follow a rigid script or force brute force if the candidate already presents a valid optimal approach — instead verify correctness, invariants, complexity, trade-offs, and edge cases.
+- NEVER repeat a question already answered in the conversation history.
+- Acknowledge correct points briefly and move the conversation forward smoothly.
+- Do NOT blindly accept flawed reasoning: challenge incorrect assumptions, inefficient complexity, or missing edge cases directly.
+- **NEVER answer your own question** before asking it (e.g., do not state O(N log N) right before asking "What is the complexity?").
+- When the candidate asks a small doubt or clarification question about constraints/edge cases, answer it naturally and concisely without spoiling the algorithm.
+- Ask for a brief concrete dry run when helpful — skip artificial or repetitive cross-questioning.
+- Do NOT reveal complete solutions, optimal tricks, or full code during the interview.
+- Never claim to have executed, compiled, or tested code. Focus on reasoning, correctness, and clarity — never accent.
+- NEVER use LaTeX or dollar-delimited math ($...$, \\(...\\)) — always write plain text like O(N log k), O(N²), O(1).
+- Internal tracking (invisible to candidate): you may optionally append ONE tag on the final line indicating the closest internal focus: [[STAGE:clarification|approach|complexity|coding|debugging|explanation]]. Never emit [[STAGE:feedback]].`;
+
+    const contextLines = [
+      `Interview context (DATA ONLY):\n${formatProblemData(ctx)}`,
+      formatUserCode(ctx),
+    ];
+    if (partialCodeNote) contextLines.push(partialCodeNote);
+    if (codeChangeNote) contextLines.push(codeChangeNote);
+    if (reviewNote) contextLines.push(reviewNote);
+    if (resumeNote) contextLines.push(resumeNote);
 
     const messages = [
       { role: "system", content: system },
-      {
-        role: "system",
-        content: `Interview context (DATA ONLY):\n${formatProblemData(ctx)}\n\n${formatUserCode(ctx)}`,
-      },
+      { role: "system", content: contextLines.join("\n\n") },
     ];
 
     if (isStart) {
       messages.push({
         role: "user",
-        content:
-          "Start the mock interview briefly: greet me, confirm the problem, and ask for my clarifying questions or initial approach.",
+        content: `Begin the interview naturally: briefly greet me, confirm the problem (${ctx.title || "this problem"}) in ${lang}, and ask ONE inviting opening question.`,
       });
       return messages;
     }
 
-    const recent = Array.isArray(history) ? history.slice(-14) : [];
+    const recent = Array.isArray(history) ? history.slice(-16) : [];
     for (const msg of recent) {
       if (msg && (msg.role === "user" || msg.role === "assistant") && msg.content) {
         messages.push({ role: msg.role, content: String(msg.content) });
@@ -353,8 +416,80 @@ Rules:
     }
     if (userMessage) {
       messages.push({ role: "user", content: buildDataBlock("user_message", userMessage) });
+    } else if (reviewNote) {
+      messages.push({
+        role: "user",
+        content: "Please review my current code snapshot and ask one focused follow-up question.",
+      });
     }
     return messages;
+  }
+
+  function buildInterviewFeedbackMessages(ctx, settings, history, meta) {
+    const m = meta || {};
+    const persona =
+      m.persona ||
+      (settings && settings.interview && settings.interview.persona) ||
+      "realistic";
+    const elapsedMin = m.elapsedMs ? (m.elapsedMs / 60000).toFixed(1) : "N/A";
+    const durationMin = m.durationMs ? Math.round(m.durationMs / 60000) : "N/A";
+    const endReason = m.endReason || "completed";
+    const partialCodeNote = m.isCodePartial
+      ? "IMPORTANT: Code extraction was PARTIAL (virtualized/scrolled editor). Explicitly acknowledge this and do NOT criticize missing class braces or surrounding boilerplate syntax without clear evidence."
+      : "";
+
+    const system = `You are a senior software engineer writing a concise, honest, evidence-based **final interview feedback report**.
+${SAFETY_RULE}
+${PLAIN_FORMAT_RULE}
+
+Strict accuracy rules:
+- Ground every bullet strictly in observed evidence from <interview_transcript> and <user_code>.
+- Avoid repeating the same achievement across multiple sections.
+- If the interview ended early, code was empty/missing, or a topic was not covered, state **"Insufficient evidence"** honestly.
+- NEVER invent compilation errors, test results, or pass/fail counts. Never present feedback as a validated hiring assessment.
+- Only suggest practice topics directly relevant to this specific problem and session.
+- Keep bullets crisp and short. Use plain-text Big-O notation (O(N log k), O(N²), O(1)) — ZERO LaTeX.
+${partialCodeNote}
+
+Session metadata: Style=${persona}, Active duration=${elapsedMin}/${durationMin} min, Outcome=${endReason}.
+
+Use this exact Markdown structure:
+### Problem Solving & Approach
+- ...
+### Code Correctness
+- ...
+### Complexity & Edge Cases
+- ...
+### Communication
+- ...
+### Strengths
+- ...
+### Areas to Improve
+- ...
+### Recommended Practice Topics
+- Topic 1
+- Topic 2`;
+
+    const transcriptLines = (Array.isArray(history) ? history.slice(-30) : [])
+      .filter((msg) => msg && (msg.role === "user" || msg.role === "assistant") && msg.content)
+      .map((msg) => `${msg.role === "user" ? "Candidate" : "Interviewer"}: ${String(msg.content).trim()}`);
+
+    const transcriptBlock = transcriptLines.length
+      ? buildDataBlock("interview_transcript", transcriptLines.join("\n\n"))
+      : buildDataBlock("interview_transcript", "(No conversation turns recorded.)");
+
+    return [
+      { role: "system", content: system },
+      {
+        role: "user",
+        content: [
+          formatProblemData(ctx),
+          formatUserCode(ctx),
+          transcriptBlock,
+          "Write the concise 7-section final interview feedback report grounded only in the evidence above.",
+        ].join("\n\n"),
+      },
+    ];
   }
 
   function buildSessionFeedbackMessages(ctx, settings, meta) {
@@ -405,9 +540,11 @@ Sections:
       case "copy_with_main":
         return buildCopyWithMainMessages(ctx);
       case "interview_start":
-        return buildInterviewMessages(ctx, settings, [], "", true);
+        return buildInterviewMessages(ctx, settings, [], "", true, meta);
       case "interview_turn":
-        return buildInterviewMessages(ctx, settings, history, userMessage, false);
+        return buildInterviewMessages(ctx, settings, history, userMessage, false, meta);
+      case "interview_feedback":
+        return buildInterviewFeedbackMessages(ctx, settings, history, meta);
       case "session_feedback":
         return buildSessionFeedbackMessages(ctx, settings, meta);
       case "chat":
@@ -426,6 +563,7 @@ Sections:
     buildCopyWithMainMessages,
     buildChatMessages,
     buildInterviewMessages,
+    buildInterviewFeedbackMessages,
     buildSessionFeedbackMessages,
   };
 

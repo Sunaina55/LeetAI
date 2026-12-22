@@ -378,7 +378,7 @@ describe("Prompt Builders & API Provider Layer", () => {
     assert.ok(mainMsgs[0].content.includes("#include <bits/stdc++.h>"));
 
     const intMsgs = prompts.buildMessages("interview_start", { context: ctx, settings });
-    assert.ok(intMsgs[0].content.includes("STRICT FAANG"));
+    assert.ok(intMsgs[0].content.includes("Interviewer persona: STRICT"));
 
     const fbMsgs = prompts.buildMessages("session_feedback", {
       context: ctx,

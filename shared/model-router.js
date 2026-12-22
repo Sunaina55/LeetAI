@@ -300,6 +300,8 @@
             fallbackReason: firstFailure
               ? `${firstFailure.provider}/${firstFailure.model} (${firstFailure.errorCode})`
               : null,
+            finishReason: result.finishReason || "",
+            truncated: Boolean(result.truncated),
             latencyMs: Math.max(0, now() - totalStart),
             ttftMs: ttftMs != null ? ttftMs : Math.max(0, now() - totalStart),
             aborted: false,

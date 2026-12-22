@@ -90,6 +90,7 @@
       const thinkFilter = errors.createThinkFilter();
       let fullText = "";
       let resolvedModel = chosenModel;
+      let finishReason = "";
       try {
         await errors.consumeSSEStream(
           response,
@@ -101,12 +102,9 @@
               return;
             }
             if (chunk && chunk.model) resolvedModel = chunk.model;
-            const delta =
-              chunk &&
-              Array.isArray(chunk.choices) &&
-              chunk.choices[0] &&
-              chunk.choices[0].delta &&
-              chunk.choices[0].delta.content;
+            const choice = chunk && Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+            if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+            const delta = choice && choice.delta && choice.delta.content;
             if (delta) {
               const filtered = thinkFilter.push(delta);
               if (filtered) {
@@ -140,7 +138,15 @@
           model: chosenModel,
         });
       }
-      return { content: finalText, provider: PROVIDER_ID, providerLabel: PROVIDER_LABEL, model: resolvedModel, usage: null };
+      return {
+        content: finalText,
+        provider: PROVIDER_ID,
+        providerLabel: PROVIDER_LABEL,
+        model: resolvedModel,
+        finishReason,
+        truncated: finishReason === "length",
+        usage: null,
+      };
     }
 
     let data = null;
@@ -150,12 +156,9 @@
       data = null;
     }
 
-    const rawContent =
-      data &&
-      Array.isArray(data.choices) &&
-      data.choices[0] &&
-      data.choices[0].message &&
-      data.choices[0].message.content;
+    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    const rawContent = choice && choice.message && choice.message.content;
+    const finishReason = (choice && choice.finish_reason) || "";
 
     const cleaned = errors.stripThinkingBlocks(rawContent);
     if (!cleaned) {
@@ -185,6 +188,8 @@
       provider: PROVIDER_ID,
       providerLabel: PROVIDER_LABEL,
       model: (data && data.model) || chosenModel,
+      finishReason,
+      truncated: finishReason === "length",
       usage,
     };
   }

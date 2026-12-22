@@ -28,6 +28,10 @@
       paid: false,
       endpoint: "https://api.groq.com/openai/v1/chat/completions",
       modelsEndpoint: "https://api.groq.com/openai/v1/models",
+      transcriptionEndpoint: "https://api.groq.com/openai/v1/audio/transcriptions",
+      whisperModels: ["whisper-large-v3-turbo", "whisper-large-v3"],
+      maxAudioBytes: 5 * 1024 * 1024,
+      maxRecordingSec: 90,
       defaultModel: "openai/gpt-oss-120b",
       keyPlaceholder: "gsk_...",
       docsUrl: "https://console.groq.com/keys",
@@ -82,6 +86,7 @@
     CHAT: "chat",
     INTERVIEW_START: "interview_start",
     INTERVIEW_TURN: "interview_turn",
+    INTERVIEW_FEEDBACK: "interview_feedback",
     SESSION_FEEDBACK: "session_feedback",
   };
 
@@ -95,6 +100,7 @@
     chat: "Context-aware Chat",
     interview_start: "Interview Mode",
     interview_turn: "Interview Mode",
+    interview_feedback: "Interview Feedback",
     session_feedback: "Post-Session Feedback",
   };
 
@@ -142,12 +148,18 @@
       { provider: "openai", model: "gpt-4o-mini" },
     ],
     interview_turn: [
-      { provider: "gemini", model: "gemini-3.6-flash" },
       { provider: "gemini", model: "gemini-3.5-flash-lite" },
+      { provider: "groq", model: "openai/gpt-oss-20b" },
+      { provider: "gemini", model: "gemini-3.6-flash" },
       { provider: "groq", model: "openai/gpt-oss-120b" },
       { provider: "openai", model: "gpt-4o-mini" },
     ],
     session_feedback: [
+      { provider: "gemini", model: "gemini-3.6-flash" },
+      { provider: "groq", model: "openai/gpt-oss-120b" },
+      { provider: "openai", model: "gpt-4o-mini" },
+    ],
+    interview_feedback: [
       { provider: "gemini", model: "gemini-3.6-flash" },
       { provider: "groq", model: "openai/gpt-oss-120b" },
       { provider: "openai", model: "gpt-4o-mini" },
@@ -188,6 +200,7 @@
     debug_code: 18000,
     analyze_code: 18000,
     session_feedback: 18000,
+    interview_feedback: 20000,
     copy_with_main: 24000,
   };
 
@@ -195,13 +208,14 @@
   const TASK_TOKEN_LIMITS = {
     next_line: 420,
     get_hint: 650,
-    interview_start: 420,
-    interview_turn: 650,
+    interview_start: 650,
+    interview_turn: 1000,
     chat: 750,
     test_cases: 800,
     debug_code: 900,
     analyze_code: 900,
-    session_feedback: 900,
+    session_feedback: 1100,
+    interview_feedback: 1600,
     copy_with_main: 2200,
   };
 
@@ -241,6 +255,14 @@
     },
     autoStartTimer: false,
     interviewerStrictness: "balanced", // supportive | balanced | strict
+    interview: {
+      persona: "realistic", // friendly | realistic | strict
+      inputMode: "text", // text | voice
+      speakResponses: false,
+      saveTranscript: false,
+      durationMode: "difficulty", // difficulty | custom
+      customDurationMin: 30,
+    },
     saveHistory: true,
     allowPaidOpenAI: false, // Explicit user consent required before using OpenAI paid API
     providers: {
@@ -261,12 +283,14 @@
     TIMERS: "leetai_timers",
     SESSIONS: "leetai_sessions",
     CONVERSATIONS: "leetai_conversations",
+    INTERVIEWS: "leetai_interviews",
     HINT_PROGRESS: "leetai_hint_progress",
     ACTIVE_PROBLEM: "leetai_active_problem",
   };
 
   const MESSAGE_TYPES = {
     AI_REQUEST: "LEETAI_AI_REQUEST",
+    TRANSCRIBE_AUDIO: "LEETAI_TRANSCRIBE_AUDIO",
     SAVE_AND_CONNECT: "LEETAI_SAVE_AND_CONNECT",
     GET_API_STATUS: "LEETAI_GET_API_STATUS",
     SET_ALARM: "LEETAI_SET_ALARM",
@@ -283,6 +307,7 @@
   const MAX_HISTORY_PROBLEMS = 40;
   const MAX_MESSAGES_PER_PROBLEM = 60;
   const MAX_SESSIONS = 200;
+  const MAX_INTERVIEWS = 50;
 
   LeetAI.constants = {
     PROVIDERS,
@@ -303,6 +328,7 @@
     MAX_HISTORY_PROBLEMS,
     MAX_MESSAGES_PER_PROBLEM,
     MAX_SESSIONS,
+    MAX_INTERVIEWS,
   };
 
   if (typeof module !== "undefined" && module.exports) {

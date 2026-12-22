@@ -62,6 +62,39 @@
       )
         ? raw.interviewerStrictness
         : base.interviewerStrictness,
+      interview: (() => {
+        const src = raw.interview && typeof raw.interview === "object" ? raw.interview : {};
+        const fallbackPersona =
+          raw.interviewerStrictness === "supportive"
+            ? "friendly"
+            : raw.interviewerStrictness === "strict"
+              ? "strict"
+              : base.interview.persona;
+        const customMin = Number(src.customDurationMin);
+        return {
+          persona: ["friendly", "realistic", "strict"].includes(src.persona)
+            ? src.persona
+            : fallbackPersona,
+          inputMode: ["text", "voice"].includes(src.inputMode)
+            ? src.inputMode
+            : base.interview.inputMode,
+          speakResponses:
+            typeof src.speakResponses === "boolean"
+              ? src.speakResponses
+              : base.interview.speakResponses,
+          saveTranscript:
+            typeof src.saveTranscript === "boolean"
+              ? src.saveTranscript
+              : base.interview.saveTranscript,
+          durationMode: ["difficulty", "custom"].includes(src.durationMode)
+            ? src.durationMode
+            : base.interview.durationMode,
+          customDurationMin:
+            Number.isFinite(customMin) && customMin >= 5 && customMin <= 120
+              ? Math.round(customMin)
+              : base.interview.customDurationMin,
+        };
+      })(),
       saveHistory: typeof raw.saveHistory === "boolean" ? raw.saveHistory : base.saveHistory,
       allowPaidOpenAI:
         typeof raw.allowPaidOpenAI === "boolean" ? raw.allowPaidOpenAI : base.allowPaidOpenAI,
@@ -85,6 +118,12 @@
     const w = Number(merged.sidebar.width);
     merged.sidebar.width =
       Number.isFinite(w) && w >= 320 && w <= 760 ? Math.round(w) : base.sidebar.width;
+    if (merged.sidebar.activeTab === "practice") {
+      merged.sidebar.activeTab = "interview";
+    }
+    if (!["mentor", "interview", "progress", "settings"].includes(merged.sidebar.activeTab)) {
+      merged.sidebar.activeTab = "mentor";
+    }
 
     return merged;
   }
@@ -162,6 +201,10 @@
         partial && partial.connectionStatus !== undefined
           ? partial.connectionStatus
           : current.connectionStatus,
+      interview: {
+        ...current.interview,
+        ...(partial && partial.interview ? partial.interview : {}),
+      },
       sidebar: {
         ...current.sidebar,
         ...(partial && partial.sidebar ? partial.sidebar : {}),
@@ -307,6 +350,108 @@
     await storageSet(constants.STORAGE_KEYS.CONVERSATIONS, {});
   }
 
+  async function getInterviews() {
+    const raw = await storageGet(constants.STORAGE_KEYS.INTERVIEWS);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  async function getUnfinishedInterviewForSlug(slug) {
+    if (!slug) return null;
+    const list = await getInterviews();
+    const key = String(slug).toLowerCase();
+    return (
+      list.find(
+        (item) =>
+          item &&
+          String(item.slug || "").toLowerCase() === key &&
+          (item.status === "paused" || item.status === "active"),
+      ) || null
+    );
+  }
+
+  async function saveInterview(record) {
+    if (!record || typeof record !== "object") return null;
+    const list = await getInterviews();
+    const allowedStatus = ["active", "paused", "completed", "timed_out"];
+    const resolvedStatus = allowedStatus.includes(record.status)
+      ? record.status
+      : record.endReason === "timed_out"
+        ? "timed_out"
+        : record.endReason === "paused"
+          ? "paused"
+          : "completed";
+    const transcriptAuthorized = Boolean(record.transcriptSaved);
+    // Privacy: never persist raw audio fields; persist transcript & code snapshot ONLY with consent
+    const entry = {
+      id: record.id || `int-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      slug: record.slug || "unknown",
+      title: record.title || "Untitled Problem",
+      difficulty: record.difficulty || "Unknown",
+      language: record.language || "C++",
+      persona: ["friendly", "realistic", "strict"].includes(record.persona)
+        ? record.persona
+        : "realistic",
+      inputMode: record.inputMode === "voice" ? "voice" : "text",
+      durationMs: Math.max(0, Number(record.durationMs) || 0),
+      elapsedMs: Math.max(0, Number(record.elapsedMs) || 0),
+      remainingMs:
+        record.remainingMs != null
+          ? Math.max(0, Number(record.remainingMs) || 0)
+          : Math.max(0, (Number(record.durationMs) || 0) - (Number(record.elapsedMs) || 0)),
+      status: resolvedStatus,
+      internalStage: record.internalStage || record.stageReached || "introduction",
+      stageReached: record.stageReached || record.internalStage || "introduction",
+      turnsCount: Math.max(0, Number(record.turnsCount) || 0),
+      endReason: record.endReason || resolvedStatus,
+      summaryMarkdown: String(record.summaryMarkdown || "").slice(0, 8000),
+      feedbackGenerated: Boolean(record.feedbackGenerated || record.summaryMarkdown),
+      isCodePartial: Boolean(record.isCodePartial),
+      transcriptSaved: transcriptAuthorized,
+      codeSnapshot:
+        transcriptAuthorized && typeof record.codeSnapshot === "string"
+          ? record.codeSnapshot.slice(0, 8000)
+          : "",
+      transcript:
+        transcriptAuthorized && Array.isArray(record.transcript)
+          ? record.transcript
+              .filter((m) => m && (m.role === "user" || m.role === "assistant") && m.content)
+              .slice(-60)
+              .map((m) => ({
+                role: m.role,
+                content: String(m.content).slice(0, 2500),
+                stage: m.stage || "",
+                timestamp: m.timestamp || Date.now(),
+              }))
+          : null,
+      createdAt: record.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+    const existingIdx = list.findIndex((item) => item && item.id === entry.id);
+    if (existingIdx >= 0) {
+      entry.createdAt = list[existingIdx].createdAt || entry.createdAt;
+      list[existingIdx] = entry;
+    } else {
+      list.unshift(entry);
+    }
+
+    const maxItems = constants.MAX_INTERVIEWS || 50;
+    if (list.length > maxItems) list.length = maxItems;
+    await storageSet(constants.STORAGE_KEYS.INTERVIEWS, list);
+    return entry;
+  }
+
+  async function deleteInterview(id) {
+    if (!id) return [];
+    const list = await getInterviews();
+    const next = list.filter((item) => item && item.id !== id);
+    await storageSet(constants.STORAGE_KEYS.INTERVIEWS, next);
+    return next;
+  }
+
+  async function clearInterviews() {
+    await storageSet(constants.STORAGE_KEYS.INTERVIEWS, []);
+  }
+
   function computeStats(sessions) {
     const list = Array.isArray(sessions) ? sessions : [];
     const total = list.length;
@@ -372,6 +517,11 @@
     saveConversation,
     clearConversation,
     clearAllConversations,
+    getInterviews,
+    getUnfinishedInterviewForSlug,
+    saveInterview,
+    deleteInterview,
+    clearInterviews,
     computeStats,
   };
 

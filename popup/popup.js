@@ -90,7 +90,7 @@
     }
 
     const toggleBtn = el("btn-toggle-sidebar");
-    const practiceBtn = el("btn-open-practice");
+    const interviewBtn = el("btn-open-interview");
     const settingsBtn = el("btn-open-settings");
     const goLeetBtn = el("btn-open-leetcode");
 
@@ -146,8 +146,8 @@
         }
       });
 
-      practiceBtn.addEventListener("click", async () => {
-        await sendToTab(activeTabId, { type: T.OPEN_SIDEBAR_TAB, payload: { tab: "practice" } });
+      interviewBtn.addEventListener("click", async () => {
+        await sendToTab(activeTabId, { type: T.OPEN_SIDEBAR_TAB, payload: { tab: "interview" } });
         window.close();
       });
 
@@ -166,7 +166,7 @@
       meta.appendChild(info);
 
       toggleBtn.classList.add("hidden");
-      practiceBtn.classList.add("hidden");
+      interviewBtn.classList.add("hidden");
       settingsBtn.classList.add("hidden");
       goLeetBtn.classList.remove("hidden");
       goLeetBtn.addEventListener("click", () => {

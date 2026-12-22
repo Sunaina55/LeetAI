@@ -28,6 +28,7 @@ const ALARM_PREFIX = "leetai-timer:";
 // In-flight dedup & cancellation registry
 const inFlightRequests = new Map();
 const activeStreams = new Map(); // requestId -> AbortController
+let inFlightTranscription = false;
 
 // Fast in-memory LRU cache for repeatable tasks (cleared on Save & Connect)
 const cache = responseCache.createResponseCache({ ttlMs: 10 * 60 * 1000, maxEntries: 50 });
@@ -112,6 +113,7 @@ function getTaskParams(action, responseLength, meta) {
     session_feedback: 0.3,
     interview_start: 0.4,
     interview_turn: 0.45,
+    interview_feedback: 0.25,
     chat: 0.35,
   };
 
@@ -303,8 +305,11 @@ async function executeRoutedAI({ payload, sender, stream, signal, onStart, onChu
     meta,
   );
 
-  const result = await modelRouter.routeTask({
-    task: action,
+  const effectiveRouteTask =
+    action === "interview_turn" && meta && meta.reviewRequested ? "analyze_code" : action;
+
+  let result = await modelRouter.routeTask({
+    task: effectiveRouteTask,
     hintLevel,
     messages,
     providerKeys: resolved.providerKeys,
@@ -317,6 +322,37 @@ async function executeRoutedAI({ payload, sender, stream, signal, onStart, onChu
     onStart,
     onChunk,
   });
+
+  // Single bounded truncation recovery for interview replies & feedback
+  if (
+    result.truncated &&
+    !result.aborted &&
+    !(signal && signal.aborted) &&
+    (action === "interview_start" ||
+      action === "interview_turn" ||
+      action === "interview_feedback")
+  ) {
+    try {
+      const boostedMax = Math.min(2800, Math.round(maxTokens * 1.8));
+      const recovered = await modelRouter.routeTask({
+        task: action === "interview_feedback" ? "interview_feedback" : "analyze_code",
+        hintLevel,
+        messages,
+        providerKeys: resolved.providerKeys,
+        allowPaidOpenAI: Boolean(resolved.settings.allowPaidOpenAI),
+        temperature: Math.max(0.15, temperature - 0.1),
+        maxTokens: boostedMax,
+        timeoutMs: Math.max(timeoutMs, 18000),
+        stream: false,
+        signal,
+      });
+      if (recovered && recovered.content) {
+        result = recovered;
+      }
+    } catch (_) {
+      // Preserve partial text with truncated flag so UI offers Retry
+    }
+  }
 
   const content =
     action === "copy_with_main"
@@ -331,6 +367,8 @@ async function executeRoutedAI({ payload, sender, stream, signal, onStart, onChu
     model: result.model,
     task: action,
     fallbackUsed: result.fallbackUsed,
+    finishReason: result.finishReason || "",
+    truncated: Boolean(result.truncated),
     latencyMs: result.latencyMs,
     ttftMs: result.ttftMs,
     aborted: Boolean(result.aborted),
@@ -447,9 +485,76 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+async function handleTranscribeAudio(payload) {
+  if (inFlightTranscription) {
+    return {
+      ok: false,
+      error: "A transcription is already in progress. Wait a moment and try again.",
+      errorCode: "BUSY",
+    };
+  }
+  const { audioBase64, mimeType, fileName } = payload || {};
+  if (!audioBase64 || typeof audioBase64 !== "string") {
+    return { ok: false, error: "No audio clip received.", errorCode: "BAD_REQUEST" };
+  }
+
+  inFlightTranscription = true;
+  try {
+    const resolved = await resolveAllProviders(null);
+    const groqKey = resolved.providerKeys && resolved.providerKeys.groq;
+    if (!groqKey) {
+      return {
+        ok: false,
+        error: "Connect a Groq API key in Settings to use voice transcription, or continue typing.",
+        errorCode: "NO_KEY",
+      };
+    }
+
+    const result = await adapters.groq.transcribeAudio({
+      audioBase64,
+      mimeType: mimeType || "audio/webm",
+      fileName: fileName || "answer.webm",
+      apiKey: groqKey,
+      timeoutMs: 25000,
+    });
+    return {
+      ok: true,
+      text: result.text,
+      model: result.model,
+      provider: result.provider,
+      latencyMs: result.latencyMs,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof providerErrors.ProviderError
+        ? err.userMessage
+        : (err && err.message) || "Voice transcription failed. Continue typing below.";
+    return {
+      ok: false,
+      error: msg,
+      errorCode: (err && err.code) || "UNKNOWN",
+    };
+  } finally {
+    inFlightTranscription = false;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
   const T = constants.MESSAGE_TYPES;
+
+  if (message.type === T.TRANSCRIBE_AUDIO) {
+    handleTranscribeAudio(message.payload)
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: (err && err.message) || "Transcription failed.",
+          errorCode: "UNKNOWN",
+        }),
+      );
+    return true;
+  }
 
   if (message.type === T.AI_REQUEST) {
     handleAIRequest(message.payload, sender)

@@ -17,6 +17,14 @@
   const MODELS_ENDPOINT =
     (constants.PROVIDERS.groq && constants.PROVIDERS.groq.modelsEndpoint) ||
     "https://api.groq.com/openai/v1/models";
+  const TRANSCRIPTION_ENDPOINT =
+    (constants.PROVIDERS.groq && constants.PROVIDERS.groq.transcriptionEndpoint) ||
+    "https://api.groq.com/openai/v1/audio/transcriptions";
+  const DEFAULT_WHISPER_MODELS =
+    (constants.PROVIDERS.groq && constants.PROVIDERS.groq.whisperModels) || [
+      "whisper-large-v3-turbo",
+      "whisper-large-v3",
+    ];
 
   async function send({
     model,
@@ -90,6 +98,7 @@
       const thinkFilter = errors.createThinkFilter();
       let fullText = "";
       let resolvedModel = chosenModel;
+      let finishReason = "";
       let usage = null;
       try {
         await errors.consumeSSEStream(
@@ -102,12 +111,9 @@
               return;
             }
             if (chunk && chunk.model) resolvedModel = chunk.model;
-            const delta =
-              chunk &&
-              Array.isArray(chunk.choices) &&
-              chunk.choices[0] &&
-              chunk.choices[0].delta &&
-              chunk.choices[0].delta.content;
+            const choice = chunk && Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+            if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+            const delta = choice && choice.delta && choice.delta.content;
             if (delta) {
               const filtered = thinkFilter.push(delta);
               if (filtered) {
@@ -165,6 +171,8 @@
         provider: PROVIDER_ID,
         providerLabel: PROVIDER_LABEL,
         model: resolvedModel,
+        finishReason,
+        truncated: finishReason === "length",
         usage,
       };
     }
@@ -176,12 +184,9 @@
       data = null;
     }
 
-    const rawContent =
-      data &&
-      Array.isArray(data.choices) &&
-      data.choices[0] &&
-      data.choices[0].message &&
-      data.choices[0].message.content;
+    const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+    const rawContent = choice && choice.message && choice.message.content;
+    const finishReason = (choice && choice.finish_reason) || "";
 
     const cleaned = errors.stripThinkingBlocks(rawContent);
     if (!cleaned) {
@@ -210,6 +215,8 @@
       provider: PROVIDER_ID,
       providerLabel: PROVIDER_LABEL,
       model: (data && data.model) || chosenModel,
+      finishReason,
+      truncated: finishReason === "length",
       usage,
     };
   }
@@ -266,11 +273,148 @@
       .sort();
   }
 
+  function base64ToBlob(base64Str, mimeType) {
+    const clean = String(base64Str || "").trim();
+    if (!clean) return new Blob([], { type: mimeType || "audio/webm" });
+    let bytes;
+    if (typeof atob === "function") {
+      const bin = atob(clean);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } else if (typeof Buffer !== "undefined") {
+      bytes = Uint8Array.from(Buffer.from(clean, "base64"));
+    } else {
+      throw new Error("Base64 decoding is unavailable in this environment.");
+    }
+    return new Blob([bytes], { type: mimeType || "audio/webm" });
+  }
+
+  /**
+   * Transcribes audio via Groq Whisper API using FormData.
+   * Automatically tries whisper-large-v3-turbo first and falls back to whisper-large-v3.
+   */
+  async function transcribeAudio({
+    audioBase64,
+    mimeType = "audio/webm",
+    fileName = "answer.webm",
+    apiKey,
+    models,
+    timeoutMs = 25000,
+    fetchImpl,
+    signal,
+  }) {
+    const key = String(apiKey || "").trim();
+    if (!key) {
+      throw new errors.ProviderError(
+        "Connect a Groq API key in Settings to use voice transcription, or continue typing.",
+        { code: "NO_KEY", retryable: false, provider: PROVIDER_ID },
+      );
+    }
+
+    const maxBytes =
+      (constants.PROVIDERS.groq && constants.PROVIDERS.groq.maxAudioBytes) || 5 * 1024 * 1024;
+    const blob = base64ToBlob(audioBase64, mimeType);
+    if (!blob || blob.size < 100) {
+      throw new errors.ProviderError(
+        "Recorded audio was empty or too short. Try recording again or type your answer.",
+        { code: "BAD_REQUEST", retryable: false, provider: PROVIDER_ID },
+      );
+    }
+    if (blob.size > maxBytes) {
+      throw new errors.ProviderError(
+        `Audio clip exceeds ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit. Keep answers concise or type instead.`,
+        { code: "BAD_REQUEST", retryable: false, provider: PROVIDER_ID },
+      );
+    }
+
+    const candidates = Array.isArray(models) && models.length > 0 ? models : DEFAULT_WHISPER_MODELS;
+    let lastErr = null;
+    const start = Date.now();
+
+    for (const modelId of candidates) {
+      const formData = new FormData();
+      formData.append("file", blob, fileName || "answer.webm");
+      formData.append("model", modelId);
+      formData.append("response_format", "json");
+
+      try {
+        const response = await errors.fetchWithTimeout(
+          fetchImpl,
+          TRANSCRIPTION_ENDPOINT,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${key}` },
+            body: formData,
+          },
+          timeoutMs,
+          PROVIDER_ID,
+          PROVIDER_LABEL,
+          modelId,
+          signal,
+        );
+
+        let data = null;
+        try {
+          data = await response.json();
+        } catch (_) {
+          data = null;
+        }
+
+        if (!response.ok) {
+          throw errors.normalizeHttpError({
+            status: response.status,
+            payload: data,
+            headers: response.headers,
+            provider: PROVIDER_ID,
+            providerLabel: PROVIDER_LABEL,
+            model: modelId,
+          });
+        }
+
+        const text = String((data && data.text) || "").trim();
+        if (!text) {
+          throw new errors.ProviderError(
+            "No speech was detected in the recording. Speak closer to the mic or type your answer.",
+            { code: "EMPTY_RESPONSE", retryable: false, provider: PROVIDER_ID, model: modelId },
+          );
+        }
+
+        return {
+          text,
+          model: modelId,
+          provider: PROVIDER_ID,
+          providerLabel: PROVIDER_LABEL,
+          latencyMs: Math.max(0, Date.now() - start),
+        };
+      } catch (err) {
+        lastErr = err;
+        const code = err && err.code;
+        if (
+          code === "ABORTED" ||
+          code === "AUTH" ||
+          code === "NO_KEY" ||
+          code === "EMPTY_RESPONSE" ||
+          code === "BAD_REQUEST"
+        ) {
+          throw err;
+        }
+        // Fallback to secondary Whisper model on MODEL_NOT_FOUND / RATE_LIMIT / SERVER / TIMEOUT
+      }
+    }
+
+    throw lastErr ||
+      new errors.ProviderError(
+        "Voice transcription failed. Please try again or continue typing.",
+        { code: "UNKNOWN", retryable: false, provider: PROVIDER_ID },
+      );
+  }
+
   const adapter = {
     id: PROVIDER_ID,
     label: PROVIDER_LABEL,
     send,
     listModels,
+    transcribeAudio,
   };
 
   LeetAI.adapters = LeetAI.adapters || {};

@@ -7,7 +7,7 @@
   }
 
   const LeetAI = (root.LeetAI = root.LeetAI || {});
-  const { constants, storage, markdown, extractor, navigation, timer } = LeetAI;
+  const { constants, storage, markdown, interviewEngine, extractor, navigation, timer, voice } = LeetAI;
   const T = constants.MESSAGE_TYPES;
   const ACTIONS = constants.AI_ACTIONS;
 
@@ -20,6 +20,21 @@
     manualOverride: null,
     showContextDrawer: false,
     interviewActive: false,
+    interviewSession: null,
+    interviewHistory: [],
+    interviewLoading: false,
+    interviewStreamingText: "",
+    expandedInterviewId: null,
+    historyViewMode: {}, // interviewId -> "conversation" | "feedback"
+    confirmClearInterviews: false,
+    interviewModal: null, // null | { kind: "leave" | "replace" }
+    lastInterviewRetry: null,
+    voiceState: "idle", // idle | requesting | recording | transcribing | error
+    voiceError: "",
+    voiceElapsedSec: 0,
+    voiceDraft: "",
+    voiceDraftFromStt: false,
+    speechSpeaking: false,
     timerState: null,
     hintsUsed: 0,
     messages: [],
@@ -46,7 +61,12 @@
   let lastRetry = null;
   let streamPort = null;
   let activeRequestId = null;
+  let activeInterviewRequestId = null;
+  let interviewWatchdogTimer = null;
   let streamRafId = null;
+  let interviewRafId = null;
+  let voiceRecorder = null;
+  let speechCtrl = null;
 
   // ---------- Messaging Helpers ----------
   function sendRuntimeMessage(msg) {
@@ -190,7 +210,7 @@
             </div>
           </div>
           <div class="header-actions">
-            <button type="button" class="timer-pill" id="header-timer" title="Open Practice & Timer">
+            <button type="button" class="timer-pill" id="header-timer" title="Open Interview &amp; Timer">
               <span id="header-timer-text">30:00</span>
             </button>
             <button type="button" class="icon-btn" id="btn-collapse" aria-label="Collapse LeetAI sidebar" title="Collapse (Esc)">&#10005;</button>
@@ -199,7 +219,7 @@
 
         <nav class="tabs" role="tablist" aria-label="LeetAI Sections">
           <button type="button" class="tab-btn" role="tab" data-tab="mentor" aria-selected="true">Mentor</button>
-          <button type="button" class="tab-btn" role="tab" data-tab="practice" aria-selected="false">Practice</button>
+          <button type="button" class="tab-btn" role="tab" data-tab="interview" aria-selected="false">Interview</button>
           <button type="button" class="tab-btn" role="tab" data-tab="progress" aria-selected="false">Progress</button>
           <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
         </nav>
@@ -207,9 +227,10 @@
         <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
         <main class="panel" id="panel-mentor"></main>
-        <main class="panel hidden" id="panel-practice"></main>
+        <main class="panel hidden" id="panel-interview"></main>
         <main class="panel hidden" id="panel-progress"></main>
         <main class="panel hidden" id="panel-settings"></main>
+        <div id="modal-root"></div>
       </aside>
     `;
     shadow.appendChild(rootWrap);
@@ -227,7 +248,7 @@
   function bindShellEvents() {
     qs("#fab").addEventListener("click", () => setSidebarOpen(true));
     qs("#btn-collapse").addEventListener("click", () => setSidebarOpen(false));
-    qs("#header-timer").addEventListener("click", () => switchTab("practice"));
+    qs("#header-timer").addEventListener("click", () => switchTab("interview"));
 
     shadow.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -262,7 +283,14 @@
     handle.addEventListener("pointercancel", endResize);
 
     sidebar.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setSidebarOpen(false);
+      if (e.key === "Escape") {
+        if (state.interviewModal) {
+          state.interviewModal = null;
+          renderModal();
+        } else {
+          setSidebarOpen(false);
+        }
+      }
     });
 
     // Delegated actions inside chat messages (copy code, copy msg, regenerate, retry)
@@ -280,7 +308,8 @@
       const msgBtn = e.target.closest('[data-action="copy-msg"]');
       if (msgBtn) {
         const msgId = msgBtn.getAttribute("data-msg-id");
-        const found = state.messages.find((m) => m.id === msgId);
+        const intMsgs = (state.interviewSession && state.interviewSession.messages) || [];
+        const found = state.messages.find((m) => m.id === msgId) || intMsgs.find((m) => m.id === msgId);
         if (found) {
           const ok = await copyText(found.content);
           msgBtn.textContent = ok ? "Copied!" : "Failed";
@@ -319,10 +348,19 @@
 
   function setSidebarOpen(open) {
     state.isOpen = Boolean(open);
-    if (state.isOpen) refreshExtractedContext(true);
+    if (state.isOpen) {
+      // Always default to Mentor tab when opening LeetAI (never auto-restore previous tab)
+      state.activeTab = "mentor";
+      refreshExtractedContext(true);
+    } else {
+      if (state.interviewActive && state.interviewSession && state.interviewSession.status === "active") {
+        pauseInterviewSession({ silent: true, keepActiveView: true });
+      } else {
+        stopInterviewMedia();
+      }
+    }
     updateOpenState();
     renderAll();
-    storage.saveSettings({ sidebar: { isOpen: state.isOpen } }).catch(() => {});
   }
 
   function updateOpenState() {
@@ -337,18 +375,27 @@
   }
 
   function switchTab(tab) {
-    if (!["mentor", "practice", "progress", "settings"].includes(tab)) return;
-    state.activeTab = tab;
+    const normalized = tab === "practice" ? "interview" : tab;
+    if (!["mentor", "interview", "progress", "settings"].includes(normalized)) return;
+    state.activeTab = normalized;
     state.confirmClearProgress = false;
     state.confirmClearChats = false;
-    storage.saveSettings({ sidebar: { activeTab: tab } }).catch(() => {});
-    if (tab === "progress") {
-      storage.getSessions().then((list) => {
-        state.sessions = list;
+    state.confirmClearInterviews = false;
+    if (normalized === "progress") {
+      Promise.all([storage.getSessions(), storage.getInterviews()]).then(([sess, ints]) => {
+        state.sessions = sess;
+        state.interviewHistory = ints;
         renderProgress();
       });
     }
-    if (tab === "settings") refreshApiStatus();
+    if (normalized === "interview") {
+      storage.getInterviews().then((list) => {
+        state.interviewHistory = list;
+        if (state.activeTab === "interview" && !state.interviewActive) renderInterview();
+      });
+      refreshApiStatus();
+    }
+    if (normalized === "settings") refreshApiStatus();
     renderTabs();
     renderActivePanel();
   }
@@ -391,7 +438,7 @@
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-selected", String(isAct));
     });
-    for (const name of ["mentor", "practice", "progress", "settings"]) {
+    for (const name of ["mentor", "interview", "progress", "settings"]) {
       const panel = qs(`#panel-${name}`);
       if (panel) panel.classList.toggle("hidden", name !== state.activeTab);
     }
@@ -436,19 +483,24 @@
       }
     }
 
-    const lockTimer = qs("#lock-timer-val");
-    if (lockTimer) lockTimer.textContent = formatted;
+    const intTimer = qs("#interview-timer-inline");
+    if (intTimer) {
+      intTimer.textContent = formatted;
+      intTimer.className = "interview-timer-inline";
+      if (isOut) intTimer.classList.add("timed_out");
+      else if (isWarn) intTimer.classList.add("warning");
+    }
 
-    const pTimer = qs("#practice-timer-display");
+    const pTimer = qs("#interview-setup-timer");
     if (pTimer) {
       pTimer.textContent = formatted;
-      pTimer.className = "timer-display";
+      pTimer.className = "timer-compact-val";
       if (isOut) pTimer.classList.add("timed_out");
       else if (isWarn) pTimer.classList.add("warning");
       else if (state.timerState.status === "running") pTimer.classList.add("running");
     }
 
-    const pFill = qs("#practice-progress-fill");
+    const pFill = qs("#interview-progress-fill");
     if (pFill) {
       pFill.style.width = `${ratio}%`;
       pFill.className = "progress-fill";
@@ -463,11 +515,12 @@
     renderTabs();
     renderToast();
     renderActivePanel();
+    renderModal();
   }
 
   function renderActivePanel() {
     if (state.activeTab === "mentor") renderMentor();
-    else if (state.activeTab === "practice") renderPractice();
+    else if (state.activeTab === "interview") renderInterview();
     else if (state.activeTab === "progress") renderProgress();
     else if (state.activeTab === "settings") renderSettings();
   }
@@ -552,31 +605,6 @@
       `
       : "";
 
-    const interviewBanner = isInterview
-      ? `
-          <div class="mode-banner">
-            <div class="mode-banner-row">
-              <div>
-                <span class="badge badge-accent">Interview Mode</span>
-                <span class="badge">${esc(capitalize(state.settings.interviewerStrictness))}</span>
-              </div>
-              <div class="btn-row" style="flex-wrap:nowrap">
-                <button type="button" class="btn btn-primary btn-sm" id="btn-start-interview" ${state.loading ? "disabled" : ""}>
-                  ${state.messages.some((m) => m.label === "Interviewer") ? "Restart" : "Start"}
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-exit-interview">Exit</button>
-              </div>
-            </div>
-            <div class="chip-row">
-              <button type="button" class="chip" data-chip="Here is my initial approach: I am thinking about ">Present approach</button>
-              <button type="button" class="chip" data-chip="What edge cases should I consider for my current code?">Check edge cases</button>
-              <button type="button" class="chip" data-chip="Let me walk through the time and space complexity of my solution.">Explain complexity</button>
-              <button type="button" class="chip" data-chip="Please wrap up the interview and give me a structured evaluation and score.">Wrap up &amp; score</button>
-            </div>
-          </div>
-        `
-      : "";
-
     const postSessionBanner = sessionEnded
       ? `
           <div class="mode-banner">
@@ -635,12 +663,8 @@
             .join("")
         : `
           <div class="empty-state">
-            <h3>${isInterview ? "Ready for your mock interview?" : "Ready to solve together"}</h3>
-            <p>${
-              isInterview
-                ? "Click Start Interview above to begin a realistic technical conversation with follow-up questions."
-                : "Try Get Hint, Next Step, Analyze Code, Test Cases, or Copy with Main — or ask doubts and paste errors below."
-            }</p>
+            <h3>Ready to solve together</h3>
+            <p>Try Get Hint, Next Step, Analyze Code, Test Cases, or Copy with Main — or ask doubts and paste errors below.</p>
             ${
               !state.apiStatus.configured
                 ? `<button type="button" class="btn btn-primary btn-sm" id="empty-open-settings">Configure API Keys</button>`
@@ -704,17 +728,12 @@
         </button>
       </div>
 
-      ${interviewBanner}
       ${postSessionBanner}
       ${mainContent}
 
       <form class="composer" id="composer">
         <div class="composer-row">
-          <textarea class="composer-input" id="composer-input" rows="1" placeholder="${
-            isInterview
-              ? "Respond to your interviewer... (Enter to send)"
-              : "Ask a doubt, paste an error, or request help... (Enter to send)"
-          }"></textarea>
+          <textarea class="composer-input" id="composer-input" rows="1" placeholder="Ask a doubt, paste an error, or request help... (Enter to send)"></textarea>
           ${
             state.loading
               ? `<button type="button" class="btn btn-danger" id="btn-stop-gen">Stop</button>`
@@ -795,20 +814,6 @@
     const emptySettingsBtn = qs("#empty-open-settings");
     if (emptySettingsBtn) emptySettingsBtn.addEventListener("click", () => switchTab("settings"));
 
-    const startInt = qs("#btn-start-interview");
-    if (startInt) {
-      startInt.addEventListener("click", startInterviewSession);
-    }
-    const exitInt = qs("#btn-exit-interview");
-    if (exitInt) {
-      exitInt.addEventListener("click", () => {
-        state.interviewActive = false;
-        showToast("Exited Interview Mode.", "info", 1800);
-        renderHeader();
-        renderActivePanel();
-      });
-    }
-
     const feedbackBtn = qs("#btn-post-feedback");
     if (feedbackBtn) {
       feedbackBtn.addEventListener("click", () => {
@@ -846,11 +851,7 @@
       const text = input.value.trim();
       if (!text || state.loading) return;
       input.value = "";
-      if (isInterview) {
-        executeAI(ACTIONS.INTERVIEW_TURN, { userMessage: text, label: "Interviewer" });
-      } else {
-        executeAI(ACTIONS.CHAT, { userMessage: text, label: "LeetAI" });
-      }
+      executeAI(ACTIONS.CHAT, { userMessage: text, label: "LeetAI" });
     });
 
     qs("#btn-clear-chat").addEventListener("click", async () => {
@@ -866,18 +867,416 @@
     if (chatList) chatList.scrollTop = chatList.scrollHeight;
   }
 
-  // ---------- Practice Tab ----------
-  function renderPractice() {
-    const panel = qs("#panel-practice");
+  // ---------- Interview Tab ----------
+  function ensureSpeechController() {
+    if (!speechCtrl && voice && voice.createSpeechController) {
+      speechCtrl = voice.createSpeechController({
+        enabled: Boolean(state.settings.interview && state.settings.interview.speakResponses),
+        onChange: (speaking) => {
+          state.speechSpeaking = speaking;
+        },
+      });
+    }
+    return speechCtrl;
+  }
+
+  function ensureVoiceRecorder() {
+    if (voiceRecorder) return voiceRecorder;
+    if (!voice || !voice.createVoiceRecorder) return null;
+    const groqCfg = constants.PROVIDERS.groq || {};
+    voiceRecorder = voice.createVoiceRecorder({
+      maxRecordingSec: groqCfg.maxRecordingSec || 90,
+      maxAudioBytes: groqCfg.maxAudioBytes || 5 * 1024 * 1024,
+      onStateChange: (nextState, message) => {
+        state.voiceState = nextState;
+        if (nextState === "error") state.voiceError = message || "Recording error.";
+        else if (nextState === "recording" || nextState === "requesting") state.voiceError = "";
+        if (state.activeTab === "interview" && state.interviewActive) renderInterview();
+      },
+      onTick: (elapsed, maxSec) => {
+        state.voiceElapsedSec = elapsed;
+        const lbl = qs("#voice-timer-label");
+        if (lbl) {
+          lbl.textContent = `Recording ${timer.formatDuration(elapsed * 1000)} / ${timer.formatDuration(maxSec * 1000)}`;
+        }
+      },
+      onAudioReady: async (audio) => {
+        const res = await sendRuntimeMessage({
+          type: T.TRANSCRIBE_AUDIO,
+          payload: {
+            audioBase64: audio.audioBase64,
+            mimeType: audio.mimeType,
+            fileName: audio.fileName,
+          },
+        });
+        if (voiceRecorder) voiceRecorder.finishTranscription();
+        if (res && res.ok && res.text) {
+          const prev = state.voiceDraft.trim();
+          state.voiceDraft = prev ? `${prev} ${res.text}` : res.text;
+          state.voiceDraftFromStt = true;
+          state.voiceError = "";
+          state.voiceState = "idle";
+          showToast("Transcribed — review or edit before sending.", "success", 2600);
+        } else {
+          state.voiceState = "error";
+          state.voiceError =
+            (res && res.error) || "Transcription failed. You can type your answer instead.";
+        }
+        if (state.activeTab === "interview") {
+          renderInterview();
+          const ta = qs("#int-input");
+          if (ta) ta.focus();
+        }
+      },
+      onError: (msg) => {
+        state.voiceError = msg || "Microphone unavailable. Use typed input below.";
+        state.voiceState = "error";
+        if (state.activeTab === "interview") renderInterview();
+      },
+    });
+    return voiceRecorder;
+  }
+
+  function stopInterviewMedia() {
+    if (voiceRecorder) {
+      voiceRecorder.cancel();
+    }
+    state.voiceState = "idle";
+    state.voiceElapsedSec = 0;
+    if (speechCtrl) {
+      speechCtrl.stop();
+    }
+    state.speechSpeaking = false;
+    if (interviewWatchdogTimer) {
+      clearTimeout(interviewWatchdogTimer);
+      interviewWatchdogTimer = null;
+    }
+    if (interviewRafId != null) {
+      cancelAnimationFrame(interviewRafId);
+      interviewRafId = null;
+    }
+    if (activeInterviewRequestId && streamPort) {
+      try {
+        streamPort.postMessage({ type: "cancel", requestId: activeInterviewRequestId });
+      } catch (_) {
+        // Ignore closed port
+      }
+      activeInterviewRequestId = null;
+    }
+    if (state.interviewLoading) {
+      state.interviewLoading = false;
+      state.interviewStreamingText = "";
+    }
+  }
+
+  function renderModal() {
+    const rootEl = qs("#modal-root");
+    if (!rootEl) return;
+    const modal = state.interviewModal;
+    if (!modal) {
+      rootEl.innerHTML = "";
+      return;
+    }
+
+    if (modal.kind === "leave") {
+      rootEl.innerHTML = `
+        <div class="modal-backdrop" id="int-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="int-modal-title">
+          <div class="modal-card">
+            <h3 class="modal-title" id="int-modal-title">Leave this interview?</h3>
+            <p class="modal-body">Your conversation and remaining time can be saved.</p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-primary" id="modal-continue">Continue Interview</button>
+              <button type="button" class="btn" id="modal-save-later">Save &amp; Resume Later</button>
+              <button type="button" class="btn btn-danger" id="modal-end-feedback">End &amp; Get Feedback</button>
+            </div>
+          </div>
+        </div>
+      `;
+      qs("#modal-continue").addEventListener("click", () => {
+        state.interviewModal = null;
+        renderModal();
+      });
+      qs("#modal-save-later").addEventListener("click", async () => {
+        state.interviewModal = null;
+        renderModal();
+        await pauseInterviewSession({ silent: false, keepActiveView: false });
+      });
+      qs("#modal-end-feedback").addEventListener("click", async () => {
+        state.interviewModal = null;
+        renderModal();
+        await finishInterviewSession("completed");
+      });
+      return;
+    }
+
+    if (modal.kind === "replace") {
+      rootEl.innerHTML = `
+        <div class="modal-backdrop" id="int-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="int-modal-title">
+          <div class="modal-card">
+            <h3 class="modal-title" id="int-modal-title">Start a new interview?</h3>
+            <p class="modal-body">You have an unfinished interview for this problem. Starting a new session will replace it with a fresh conversation and timer.</p>
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel-replace">Keep Existing Session</button>
+              <button type="button" class="btn btn-primary" id="modal-confirm-replace">Start New Interview</button>
+            </div>
+          </div>
+        </div>
+      `;
+      qs("#modal-cancel-replace").addEventListener("click", () => {
+        state.interviewModal = null;
+        renderModal();
+      });
+      qs("#modal-confirm-replace").addEventListener("click", async () => {
+        const unfinished = modal.existingId;
+        state.interviewModal = null;
+        renderModal();
+        if (unfinished) {
+          await storage.deleteInterview(unfinished);
+          state.interviewHistory = await storage.getInterviews();
+        }
+        startInterviewSession();
+      });
+    }
+  }
+
+  function formatStatusLabel(status) {
+    if (status === "active") return "Active";
+    if (status === "paused") return "Paused";
+    if (status === "timed_out") return "Timed Out";
+    return "Completed";
+  }
+
+  function statusBadgeClass(status) {
+    if (status === "active") return "badge-accent";
+    if (status === "paused") return "badge-medium";
+    if (status === "timed_out") return "badge-hard";
+    return "badge-easy";
+  }
+
+  async function persistInterviewSession(session, overrideStatus) {
+    if (!session || !session.id) return null;
+    const status = overrideStatus || session.status || "active";
+    const ts = state.timerState;
+    const elapsedMs = ts && ts.slug === session.slug
+      ? timer.getElapsedMs(ts)
+      : Math.max(0, Number(session.savedElapsedMs) || 0);
+    const remainingMs = ts && ts.slug === session.slug
+      ? timer.getRemainingMs(ts)
+      : Math.max(0, (Number(session.durationMs) || 0) - elapsedMs);
+    const cleanMsgs = (session.messages || []).filter(
+      (m) => m && (m.role === "user" || m.role === "assistant") && m.content,
+    );
+    const saved = await storage.saveInterview({
+      id: session.id,
+      slug: session.slug,
+      title: session.title,
+      difficulty: session.difficulty || "Unknown",
+      language: session.language,
+      persona: session.persona,
+      inputMode: session.inputMode,
+      durationMs: session.durationMs,
+      elapsedMs,
+      remainingMs,
+      status,
+      internalStage: session.stage || "introduction",
+      stageReached: session.stage || "introduction",
+      turnsCount: session.turnsCount || 0,
+      endReason: status,
+      summaryMarkdown: session.reportMarkdown && session.feedbackGenerated ? session.reportMarkdown : "",
+      feedbackGenerated: Boolean(session.feedbackGenerated),
+      isCodePartial: Boolean(session.isCodePartial),
+      transcriptSaved: Boolean(session.saveTranscript),
+      codeSnapshot: session.saveTranscript ? session.lastCodeSnapshot || "" : "",
+      transcript: session.saveTranscript ? cleanMsgs : null,
+      createdAt: session.startedAt || Date.now(),
+    });
+    if (saved) session.savedRecordId = saved.id;
+    state.interviewHistory = await storage.getInterviews();
+    return saved;
+  }
+
+  async function pauseInterviewSession({ silent = false, keepActiveView = false } = {}) {
+    const session = state.interviewSession;
+    if (!session) return;
+    stopInterviewMedia();
+    session.status = "paused";
+    if (state.timerState && state.timerState.status === "running") {
+      state.timerState = timer.pauseTimer(state.timerState);
+      await storage.saveTimerForProblem(session.slug, state.timerState);
+      syncBackgroundAlarm();
+    }
+    session.savedElapsedMs = timer.getElapsedMs(state.timerState);
+    session.savedRemainingMs = timer.getRemainingMs(state.timerState);
+    await persistInterviewSession(session, "paused");
+
+    if (!keepActiveView) {
+      state.interviewActive = false;
+      state.interviewSession = null;
+      state.voiceDraft = "";
+      state.voiceDraftFromStt = false;
+      state.voiceError = "";
+    }
+    if (!silent) {
+      showToast("Interview paused & saved. Resume anytime.", "info", 2400);
+    }
+    renderHeader();
+    renderActivePanel();
+  }
+
+  async function resumeInterviewRecord(record) {
+    if (!record) return;
+    if (record.slug && state.slug && record.slug !== state.slug) {
+      showToast(`Open "${record.title}" on LeetCode to resume this interview.`, "warning", 4000);
+      return;
+    }
+    stopInterviewMedia();
+    refreshExtractedContext(true);
+    const ctx = getEffectiveContext();
+    const prefs = state.settings.interview || constants.DEFAULT_SETTINGS.interview;
+    const durationMs = Math.max(60 * 1000, Number(record.durationMs) || 30 * 60 * 1000);
+    const elapsedMs = Math.max(0, Number(record.elapsedMs) || 0);
+    const remainingMs =
+      record.remainingMs != null
+        ? Math.max(0, Number(record.remainingMs) || 0)
+        : Math.max(0, durationMs - elapsedMs);
+
+    // Restore exact remaining time inside the shared timer engine (never creates a duplicate timer)
+    state.timerState = {
+      slug: record.slug || state.slug,
+      title: record.title || ctx.title,
+      difficulty: ["Easy", "Medium", "Hard"].includes(record.difficulty) ? record.difficulty : "Medium",
+      mode: "interview",
+      durationMs,
+      startedAt: Date.now(),
+      accumulatedMs: Math.max(0, durationMs - remainingMs),
+      status: remainingMs > 0 ? "running" : "timed_out",
+      completedAt: remainingMs > 0 ? null : Date.now(),
+      aiUnlockedAfterEnd: remainingMs <= 0,
+      sessionRecorded: false,
+    };
+    await storage.saveTimerForProblem(state.slug, state.timerState);
+    syncBackgroundAlarm();
+
+    const restoredMessages =
+      record.transcriptSaved && Array.isArray(record.transcript)
+        ? record.transcript.map((m, i) => ({
+            id: `im-rest-${i}-${m.timestamp || Date.now()}`,
+            role: m.role,
+            content: m.content,
+            stage: m.stage || record.internalStage || "approach",
+            timestamp: m.timestamp || Date.now(),
+          }))
+        : [];
+
+    state.interviewSession = interviewEngine.createInterviewSession({
+      id: record.id,
+      slug: record.slug || state.slug,
+      title: record.title || ctx.title,
+      difficulty: record.difficulty || ctx.difficulty || "",
+      language: record.language || ctx.language || "C++",
+      persona: record.persona || prefs.persona || "realistic",
+      inputMode: record.inputMode || prefs.inputMode || "text",
+      speakResponses: Boolean(prefs.speakResponses),
+      saveTranscript: Boolean(record.transcriptSaved),
+      durationMs,
+      initialCode: record.codeSnapshot || ctx.code || "",
+    });
+    state.interviewSession.stage = record.internalStage || "approach";
+    state.interviewSession.turnsCount = Number(record.turnsCount) || 0;
+    state.interviewSession.messages = restoredMessages;
+    state.interviewSession.resumed = true;
+    state.interviewSession.resumedNotice = !record.transcriptSaved;
+    state.interviewSession.savedRecordId = record.id;
+    state.interviewActive = true;
+    state.activeTab = "interview";
+    state.voiceDraft = "";
+    state.voiceDraftFromStt = false;
+    state.voiceError = "";
+
+    const sc = ensureSpeechController();
+    if (sc) sc.setEnabled(Boolean(prefs.speakResponses));
+
+    await persistInterviewSession(state.interviewSession, "active");
+    renderTabs();
+    renderHeader();
+    renderInterview();
+    showToast(
+      restoredMessages.length
+        ? "Interview resumed from where you left off."
+        : "Timer resumed. (Transcript wasn't saved, so conversation starts fresh.)",
+      "success",
+      3000,
+    );
+  }
+
+  function stopInterviewStreamOnly() {
+    if (activeInterviewRequestId && streamPort) {
+      try {
+        streamPort.postMessage({ type: "cancel", requestId: activeInterviewRequestId });
+      } catch (_) {
+        // Ignore
+      }
+    }
+  }
+
+  function getGroqConfigured() {
+    const provs = (state.apiStatus && state.apiStatus.providers) || {};
+    return Boolean(provs.groq && provs.groq.configured);
+  }
+
+  function renderInterview() {
+    const panel = qs("#panel-interview");
     if (!panel) return;
+    const session = state.interviewSession;
+
+    if (state.interviewActive && session && (session.status === "active" || session.status === "paused")) {
+      renderInterviewActive(panel, session);
+      return;
+    }
+    if (session && session.reportMarkdown) {
+      renderInterviewReport(panel, session);
+      return;
+    }
+    renderInterviewSetup(panel);
+  }
+
+  function speakerSvg(enabled) {
+    if (enabled) {
+      return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+    }
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  }
+
+  function backArrowSvg() {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`;
+  }
+
+  function findUnfinishedForCurrentSlug() {
+    if (!state.slug || !Array.isArray(state.interviewHistory)) return null;
+    const key = String(state.slug).toLowerCase();
+    return (
+      state.interviewHistory.find(
+        (item) =>
+          item &&
+          String(item.slug || "").toLowerCase() === key &&
+          (item.status === "paused" || item.status === "active"),
+      ) || null
+    );
+  }
+
+  function renderInterviewSetup(panel) {
     const esc = markdown.escapeHTML;
     const ctx = getEffectiveContext();
+    const prefs = state.settings.interview || constants.DEFAULT_SETTINGS.interview;
     const ts = state.timerState;
-    const diff = (ts && ts.difficulty) || ctx.difficulty || "Medium";
+    const diff = ctx.difficulty || (ts && ts.difficulty) || "Unknown";
+    const diffKnown = ["Easy", "Medium", "Hard"].includes(diff);
+    const defaultMinForDiff = Math.round(
+      timer.getDurationForDifficulty(diffKnown ? diff : "Medium", state.settings.timers) / 60000,
+    );
+    const selectedLang = ctx.language || state.settings.preferredLanguage || "C++";
+    const groqReady = getGroqConfigured();
     const remaining = timer.getRemainingMs(ts);
-    const ratio = ts && ts.durationMs > 0
-      ? Math.min(100, (timer.getElapsedMs(ts) / ts.durationMs) * 100)
-      : 0;
     const statusMap = {
       idle: "Ready",
       running: "Running",
@@ -886,42 +1285,111 @@
       timed_out: "Time's Up",
     };
     const statusLabel = statusMap[(ts && ts.status) || "idle"] || "Ready";
+    const unfinished = findUnfinishedForCurrentSlug();
 
-    const timeoutBanner =
-      ts && ts.status === "timed_out"
-        ? `
-          <div class="timeout-banner">
-            <strong>Time is up for ${esc(ctx.title)}.</strong>
-            <span>Review your solution or request post-session feedback.</span>
-            <div class="btn-row">
-              <button type="button" class="btn btn-primary btn-sm" id="p-get-feedback">Get Post-Session Feedback</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="p-reset-after">Reset Timer</button>
-            </div>
+    const resumeCardHtml = unfinished
+      ? `
+        <div class="resume-card">
+          <div class="resume-card-head">
+            <strong style="font-size:12.5px;color:var(--text-primary)">Unfinished Interview</strong>
+            <span class="badge ${statusBadgeClass(unfinished.status)}">${formatStatusLabel(unfinished.status)}</span>
           </div>
-        `
-        : "";
+          <div class="resume-card-meta">
+            ${esc(capitalize(unfinished.persona))} &middot; ${esc(unfinished.language || "C++")} &middot;
+            ${timer.formatDuration(unfinished.remainingMs != null ? unfinished.remainingMs : Math.max(0, unfinished.durationMs - unfinished.elapsedMs))} left
+            ${unfinished.transcriptSaved && unfinished.transcript ? ` &middot; ${unfinished.transcript.length} messages` : " &middot; summary only"}
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-resume-interview" style="flex:1">Resume Interview</button>
+            <button type="button" class="btn" id="btn-replace-interview">Start New</button>
+          </div>
+        </div>
+      `
+      : "";
 
     panel.innerHTML = `
       <div class="panel-scroll">
-        ${timeoutBanner}
+        ${resumeCardHtml}
 
         <div class="card">
           <div class="card-title">
-            <span>Interview Mode</span>
-            ${state.interviewActive ? `<span class="badge badge-accent">Active</span>` : ""}
+            <span>Mock Technical Interview</span>
+            <span class="badge ${diffBadgeClass(diff)}">${esc(diff)}</span>
           </div>
-          <p class="field-hint" style="margin:0 0 10px">
-            Simulate a live technical interview with clarifying questions, complexity checks, edge-case probing, and a final rubric.
-          </p>
-          <div class="btn-row">
-            <button type="button" class="btn btn-primary" id="p-start-interview" style="flex:1">
-              ${state.interviewActive ? "Restart Interview" : "Start Interview"}
-            </button>
+
+          <div class="field">
+            <label>Duration</label>
+            <div class="seg-group seg-2" style="margin-bottom:6px">
+              <button type="button" class="seg-btn ${prefs.durationMode === "difficulty" ? "active" : ""}" data-int-durmode="difficulty">By Difficulty (${defaultMinForDiff}m)</button>
+              <button type="button" class="seg-btn ${prefs.durationMode === "custom" ? "active" : ""}" data-int-durmode="custom">Custom Minutes</button>
+            </div>
             ${
-              state.interviewActive
-                ? `<button type="button" class="btn btn-ghost" id="p-exit-interview">Exit</button>`
+              prefs.durationMode === "custom"
+                ? `<input class="input" id="int-custom-min" type="number" min="5" max="120" value="${prefs.customDurationMin}" aria-label="Custom interview duration in minutes" />`
                 : ""
             }
+          </div>
+
+          <div class="field">
+            <label>Interviewer Style</label>
+            <div class="seg-group">
+              <button type="button" class="seg-btn ${prefs.persona === "friendly" ? "active" : ""}" data-int-persona="friendly">Friendly</button>
+              <button type="button" class="seg-btn ${prefs.persona === "realistic" ? "active" : ""}" data-int-persona="realistic">Realistic</button>
+              <button type="button" class="seg-btn ${prefs.persona === "strict" ? "active" : ""}" data-int-persona="strict">Strict</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="int-lang">Programming Language</label>
+            <select class="select" id="int-lang">
+              ${constants.LANGUAGES.map(
+                (l) => `<option value="${esc(l)}" ${selectedLang === l ? "selected" : ""}>${esc(l)}</option>`,
+              ).join("")}
+            </select>
+          </div>
+
+          <div class="field">
+            <label>Your Answer Mode</label>
+            <div class="seg-group seg-2">
+              <button type="button" class="seg-btn ${prefs.inputMode === "text" ? "active" : ""}" data-int-mode="text">Text</button>
+              <button type="button" class="seg-btn ${prefs.inputMode === "voice" ? "active" : ""}" data-int-mode="voice">Voice (Push-to-Talk)</button>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Save transcript locally</div>
+              <div class="toggle-sub">Required to recover and view full conversation history</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="int-transcript-toggle" ${prefs.saveTranscript ? "checked" : ""} />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          ${
+            prefs.inputMode === "voice"
+              ? `<div class="privacy-note ${groqReady ? "" : "warn"}">
+                  ${
+                    groqReady
+                      ? "Audio is recorded only when you press Record and sent to Groq Whisper for transcription. Raw audio is never saved. Use the speaker icon inside the interview to toggle AI voice."
+                      : "Connect a free Groq key in Settings for voice transcription — or start now using typed input."
+                  }
+                </div>`
+              : `<div class="privacy-note">
+                  ${
+                    prefs.saveTranscript
+                      ? "Conversation messages and remaining time save locally so you can pause and resume anytime. Raw audio is never saved."
+                      : "Only session summaries and remaining time save locally. Enable 'Save transcript locally' above to restore full conversations."
+                  }
+                </div>`
+          }
+
+          <button type="button" class="btn btn-primary" id="btn-launch-interview" style="width:100%">
+            ${unfinished ? "Start New Interview" : "Start Interview"}
+          </button>
+          <div class="field-hint" style="text-align:center;margin-top:8px">
+            View saved interviews &amp; transcripts in <button type="button" class="btn-ghost" id="int-open-history-link" style="border:none;padding:0;color:var(--accent-bright);font-size:10.5px;cursor:pointer;text-decoration:underline;background:none">Progress → Interview History</button>.
           </div>
         </div>
 
@@ -930,42 +1398,29 @@
             <span>Session Timer</span>
             <span class="badge ${ts && ts.status === "running" ? "badge-accent" : ts && ts.status === "timed_out" ? "badge-hard" : ""}">${esc(statusLabel)}</span>
           </div>
-
-          <div class="timer-display ${ts && ts.status === "running" ? "running" : ts && ts.status === "timed_out" ? "timed_out" : ""}" id="practice-timer-display">
-            ${timer.formatDuration(remaining)}
+          <div class="timer-compact">
+            <div class="timer-compact-val ${ts && ts.status === "running" ? "running" : ts && ts.status === "timed_out" ? "timed_out" : ""}" id="interview-setup-timer">
+              ${timer.formatDuration(remaining)}
+            </div>
+            <div class="btn-row" style="flex-wrap:nowrap">
+              ${
+                ts && ts.status === "running"
+                  ? `<button type="button" class="btn btn-sm" id="t-pause">Pause</button>`
+                  : ts && ts.status === "paused"
+                    ? `<button type="button" class="btn btn-primary btn-sm" id="t-resume">Resume</button>`
+                    : `<button type="button" class="btn btn-primary btn-sm" id="t-start">${ts && (ts.status === "completed" || ts.status === "timed_out") ? "Restart" : "Start"}</button>`
+              }
+              <button type="button" class="btn btn-sm" id="t-reset">Reset</button>
+              <button type="button" class="btn btn-sm" id="t-complete" ${ts && ts.status === "completed" ? "disabled" : ""}>Done</button>
+            </div>
           </div>
-          <div class="progress-track">
-            <div class="progress-fill ${ts && ts.status === "timed_out" ? "timed_out" : ""}" id="practice-progress-fill" style="width:${ratio}%"></div>
+          <div class="progress-track" style="margin-top:8px;margin-bottom:8px">
+            <div class="progress-fill ${ts && ts.status === "timed_out" ? "timed_out" : ""}" id="interview-progress-fill" style="width:${ts && ts.durationMs > 0 ? Math.min(100, (timer.getElapsedMs(ts) / ts.durationMs) * 100) : 0}%"></div>
           </div>
-
-          <div class="btn-row" style="justify-content:center;margin-bottom:10px">
-            ${
-              ts && ts.status === "running"
-                ? `<button type="button" class="btn" id="t-pause">Pause</button>`
-                : ts && ts.status === "paused"
-                  ? `<button type="button" class="btn btn-primary" id="t-resume">Resume</button>`
-                  : `<button type="button" class="btn btn-primary" id="t-start">${ts && (ts.status === "completed" || ts.status === "timed_out") ? "Start Again" : "Start"}</button>`
-            }
-            <button type="button" class="btn" id="t-reset">Reset</button>
-            <button type="button" class="btn btn-primary" id="t-complete" ${ts && ts.status === "completed" ? "disabled" : ""}>Complete Session</button>
-          </div>
-
-          <hr class="divider" />
-
-          <div class="field">
-            <label for="p-diff-select">Detected Difficulty (sets default timer)</label>
-            <select class="select" id="p-diff-select">
-              <option value="Easy" ${diff === "Easy" ? "selected" : ""}>Easy — ${state.settings.timers.easy} min</option>
-              <option value="Medium" ${diff === "Medium" ? "selected" : ""}>Medium — ${state.settings.timers.medium} min</option>
-              <option value="Hard" ${diff === "Hard" ? "selected" : ""}>Hard — ${state.settings.timers.hard} min</option>
-            </select>
-            <span class="field-hint">Customize durations anytime in Settings. Timers persist across refresh &amp; navigation.</span>
-          </div>
-
-          <div class="toggle-row">
+          <div class="toggle-row" style="border-top:none;padding:2px 0 0">
             <div>
               <div class="toggle-label">Auto-start timer</div>
-              <div class="toggle-sub">Automatically start when opening a new problem</div>
+              <div class="toggle-sub">Start automatically on new problems</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="p-autostart" ${state.settings.autoStartTimer ? "checked" : ""} />
@@ -976,68 +1431,750 @@
       </div>
     `;
 
-    qs("#p-start-interview").addEventListener("click", () => {
-      switchTab("mentor");
-      startInterviewSession();
-    });
-    const exitIntBtn = qs("#p-exit-interview");
-    if (exitIntBtn) {
-      exitIntBtn.addEventListener("click", () => {
-        state.interviewActive = false;
-        showToast("Exited Interview Mode.", "info", 1800);
-        renderHeader();
-        renderPractice();
+    const saveInterviewPrefs = async (patch) => {
+      state.settings = await storage.saveSettings({
+        interview: { ...(state.settings.interview || {}), ...patch },
+      });
+    };
+
+    const resumeBtnTop = qs("#btn-resume-interview");
+    if (resumeBtnTop && unfinished) {
+      resumeBtnTop.addEventListener("click", () => resumeInterviewRecord(unfinished));
+    }
+    const replaceBtn = qs("#btn-replace-interview");
+    if (replaceBtn && unfinished) {
+      replaceBtn.addEventListener("click", () => {
+        state.interviewModal = { kind: "replace", existingId: unfinished.id };
+        renderModal();
       });
     }
 
+    panel.querySelectorAll("[data-int-durmode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await saveInterviewPrefs({ durationMode: btn.dataset.intDurmode });
+        renderInterview();
+      });
+    });
+
+    const customMinInput = qs("#int-custom-min");
+    if (customMinInput) {
+      customMinInput.addEventListener("change", async (e) => {
+        const val = Math.max(5, Math.min(120, Math.round(Number(e.target.value) || 30)));
+        e.target.value = String(val);
+        await saveInterviewPrefs({ customDurationMin: val });
+      });
+    }
+
+    panel.querySelectorAll("[data-int-persona]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await saveInterviewPrefs({ persona: btn.dataset.intPersona });
+        renderInterview();
+      });
+    });
+
+    panel.querySelectorAll("[data-int-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await saveInterviewPrefs({ inputMode: btn.dataset.intMode });
+        renderInterview();
+      });
+    });
+
+    qs("#int-lang").addEventListener("change", async (e) => {
+      const lang = e.target.value;
+      if (state.context) state.context.language = lang;
+      state.settings = await storage.saveSettings({ preferredLanguage: lang });
+    });
+
+    const transcriptToggle = qs("#int-transcript-toggle");
+    if (transcriptToggle) {
+      transcriptToggle.addEventListener("change", async (e) => {
+        const checked = Boolean(e && e.currentTarget ? e.currentTarget.checked : e && e.target && e.target.checked);
+        try {
+          await saveInterviewPrefs({ saveTranscript: checked });
+          renderInterview();
+        } catch (err) {
+          showToast((err && err.message) || "Could not save transcript preference.", "error", 3000);
+        }
+      });
+    }
+
+    const launchBtn = qs("#btn-launch-interview");
+    if (launchBtn) {
+      launchBtn.addEventListener("click", () => {
+        if (unfinished) {
+          state.interviewModal = { kind: "replace", existingId: unfinished.id };
+          renderModal();
+          return;
+        }
+        startInterviewSession();
+      });
+    }
+
+    const historyLink = qs("#int-open-history-link");
+    if (historyLink) historyLink.addEventListener("click", () => switchTab("progress"));
+
+    // Reused timer controls
     const startBtn = qs("#t-start");
     if (startBtn) startBtn.addEventListener("click", handleStartTimer);
     const pauseBtn = qs("#t-pause");
     if (pauseBtn) pauseBtn.addEventListener("click", handlePauseTimer);
     const resumeBtn = qs("#t-resume");
     if (resumeBtn) resumeBtn.addEventListener("click", handleResumeTimer);
-    qs("#t-reset").addEventListener("click", handleResetTimer);
-    qs("#t-complete").addEventListener("click", handleCompleteSession);
+    const resetBtn = qs("#t-reset");
+    if (resetBtn) resetBtn.addEventListener("click", handleResetTimer);
+    const completeBtn = qs("#t-complete");
+    if (completeBtn) completeBtn.addEventListener("click", handleCompleteSession);
+    const autoStartToggle = qs("#p-autostart");
+    if (autoStartToggle) {
+      autoStartToggle.addEventListener("change", async (e) => {
+        const checked = Boolean(e && e.currentTarget ? e.currentTarget.checked : e && e.target && e.target.checked);
+        try {
+          state.settings = await storage.saveSettings({ autoStartTimer: checked });
+          showToast(checked ? "Auto-start enabled." : "Auto-start disabled.", "info", 2000);
+        } catch (err) {
+          showToast((err && err.message) || "Could not save auto-start preference.", "error", 3000);
+        }
+      });
+    }
+  }
 
-    const feedbackBtn = qs("#p-get-feedback");
-    if (feedbackBtn) {
-      feedbackBtn.addEventListener("click", () => {
-        switchTab("mentor");
-        executeAI(ACTIONS.SESSION_FEEDBACK, {
-          label: "Post-Session Feedback",
-          meta: {
-            mode: state.interviewActive ? "interview" : "practice",
-            status: "timed_out",
-            elapsedMs: timer.getElapsedMs(state.timerState),
-            durationMs: state.timerState ? state.timerState.durationMs : 0,
-          },
+  function renderInterviewActive(panel, session) {
+    const esc = markdown.escapeHTML;
+    const ts = state.timerState;
+    const remaining = timer.getRemainingMs(ts);
+    const isWarn = ts && ts.status === "running" && remaining <= 120000 && remaining > 0;
+    const isOut = ts && ts.status === "timed_out";
+    const isPaused = ts && ts.status === "paused";
+    const maxRec = (constants.PROVIDERS.groq && constants.PROVIDERS.groq.maxRecordingSec) || 90;
+    const groqReady = getGroqConfigured();
+    const speechSupported = ensureSpeechController() ? ensureSpeechController().isSupported() : false;
+    const speakOn = Boolean(state.settings.interview && state.settings.interview.speakResponses);
+
+    const msgsHtml = session.messages.length
+      ? session.messages
+          .map((m) => {
+            const roleLabel = m.role === "user" ? "You" : m.role === "error" ? "Error" : "Interviewer";
+            const bodyHtml =
+              m.role === "user"
+                ? `<div class="md-body">${esc(m.content).replace(/\n/g, "<br />")}</div>`
+                : m.role === "error"
+                  ? `<div class="md-body">${esc(m.content)}</div>`
+                  : `<div class="md-body">${markdown.renderMarkdown(m.content)}</div>`;
+            const toolsHtml =
+              m.role === "assistant"
+                ? `<button type="button" class="msg-copy-btn" data-action="copy-msg" data-msg-id="${esc(m.id)}">Copy</button>`
+                : m.role === "error" && state.lastInterviewRetry
+                  ? `<button type="button" class="msg-copy-btn" id="int-retry-err">Retry</button>`
+                  : "";
+            const truncatedHtml =
+              m.role === "assistant" && m.truncated
+                ? `<div class="msg-truncated-note">
+                    <span>Response hit length limit and may be incomplete.</span>
+                    <button type="button" class="msg-copy-btn" id="int-retry-trunc">Retry</button>
+                  </div>`
+                : "";
+            const metaHtml =
+              m.role === "assistant" && m.metaInfo && m.metaInfo.provider
+                ? `<div class="msg-meta"><span class="msg-meta-pill">${esc(m.metaInfo.providerLabel || m.metaInfo.provider)}</span>${m.metaInfo.latencyMs != null ? `<span>${esc(String(m.metaInfo.latencyMs))}ms</span>` : ""}</div>`
+                : "";
+            return `
+              <article class="msg ${m.role}">
+                <div class="msg-head">
+                  <span class="msg-role">${esc(roleLabel)}</span>
+                  <div class="msg-tools">${toolsHtml}</div>
+                </div>
+                ${bodyHtml}
+                ${truncatedHtml}
+                ${metaHtml}
+              </article>
+            `;
+          })
+          .join("")
+      : `<div class="empty-state"><p>${session.resumed ? "Welcome back — continue your discussion below." : "Starting your interview..."}</p></div>`;
+
+    const loadingHtml = state.interviewLoading
+      ? `<article class="msg" id="int-streaming-msg">
+          <div class="msg-head">
+            <span class="msg-role">Interviewer</span>
+            <div class="msg-tools">
+              <button type="button" class="msg-copy-btn" id="int-stop-gen">Stop</button>
+            </div>
+          </div>
+          <div class="md-body" id="int-streaming-body">${
+            state.interviewStreamingText
+              ? markdown.renderMarkdown(interviewEngine.parseStageDirective(state.interviewStreamingText).cleanText)
+              : `<div class="loading-row"><span class="spinner" aria-hidden="true"></span><span>Thinking...</span></div>`
+          }</div>
+        </article>`
+      : "";
+
+    const showVoiceControls = session.inputMode === "voice";
+    const isRec = state.voiceState === "recording";
+    const isReq = state.voiceState === "requesting";
+    const isTrans = state.voiceState === "transcribing";
+
+    const voiceBarHtml = showVoiceControls
+      ? `
+        <div class="voice-bar">
+          <div class="voice-status" id="voice-timer-label">
+            ${
+              isRec
+                ? `<span class="rec-dot" aria-hidden="true"></span><span>Recording ${timer.formatDuration(state.voiceElapsedSec * 1000)} / ${timer.formatDuration(maxRec * 1000)}</span>`
+                : isReq
+                  ? `<span class="spinner" aria-hidden="true"></span><span>Requesting mic permission...</span>`
+                  : isTrans
+                    ? `<span class="spinner" aria-hidden="true"></span><span>Transcribing via Groq Whisper...</span>`
+                    : groqReady
+                      ? `<span>Push-to-talk ready (max ${maxRec}s · Groq Whisper)</span>`
+                      : `<span>Groq key missing — use typed input below</span>`
+            }
+          </div>
+          <button type="button" class="btn-record ${isRec ? "recording" : ""}" id="btn-voice-ptt" ${isReq || isTrans || (!groqReady && !isRec) ? "disabled" : ""}>
+            ${isRec ? "Stop" : isTrans ? "Working..." : "Record"}
+          </button>
+        </div>
+        ${state.voiceError ? `<div class="voice-error">${esc(state.voiceError)}</div>` : ""}
+      `
+      : "";
+
+    panel.innerHTML = `
+      <div class="interview-shell">
+        <div class="interview-topbar">
+          <div class="interview-topbar-row" style="margin-bottom:6px">
+            <div class="stage-indicator" style="gap:7px">
+              <button type="button" class="int-icon-btn" id="int-back-btn" aria-label="Back to Interview setup" title="Back">${backArrowSvg()}</button>
+              <div style="min-width:0">
+                <div class="stage-name" title="${esc(session.title)}">${esc(session.title)}</div>
+                <div style="font-size:10.5px;color:var(--text-muted)">${esc(capitalize(session.persona))} &middot; ${esc(session.language)} &middot; <span style="color:${isPaused ? "var(--medium)" : "var(--accent-bright)"}">${isPaused ? "Paused" : "Active"}</span></div>
+              </div>
+            </div>
+            <span class="interview-timer-inline ${isOut ? "timed_out" : isWarn ? "warning" : ""}" id="interview-timer-inline">${timer.formatDuration(remaining)}</span>
+          </div>
+          <div class="interview-controls">
+            <div class="btn-row" style="flex-wrap:nowrap">
+              <button type="button" class="btn btn-ghost btn-sm" id="int-timer-toggle">${isPaused ? "Resume" : "Pause"}</button>
+              ${
+                speechSupported
+                  ? `<button type="button" class="int-icon-btn ${speakOn ? "active" : ""}" id="int-tts-toggle" aria-label="${speakOn ? "Mute interviewer voice" : "Unmute interviewer voice"}" title="${speakOn ? "Interviewer voice: On (click to mute)" : "Interviewer voice: Muted (click to speak aloud)"}">${speakerSvg(speakOn)}</button>`
+                  : `<span class="badge">TTS N/A</span>`
+              }
+            </div>
+            <div class="btn-row" style="flex-wrap:nowrap">
+              <button type="button" class="btn btn-primary btn-sm" id="int-end-feedback" ${state.interviewLoading ? "disabled" : ""}>End &amp; Feedback</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="interview-messages" id="int-msg-list">
+          ${msgsHtml}
+          ${loadingHtml}
+        </div>
+
+        <form class="composer" id="int-composer">
+          <div class="chip-row" style="margin-bottom:6px">
+            <button type="button" class="chip" id="int-chip-review" ${state.interviewLoading ? "disabled" : ""}>Review my code</button>
+            <button type="button" class="chip" data-int-chip="Let me think out loud: ">Think out loud</button>
+            <button type="button" class="chip" data-int-chip="Could you clarify this constraint? ">Ask clarification</button>
+          </div>
+          ${voiceBarHtml}
+          ${state.voiceDraftFromStt ? `<div class="interview-draft-note">Transcript ready — review or edit before sending.</div>` : ""}
+          <div class="composer-row">
+            <textarea class="composer-input" id="int-input" rows="2" placeholder="${
+              showVoiceControls
+                ? "Record above or type your response... (Enter to send)"
+                : "Type your response... (Enter to send)"
+            }">${esc(state.voiceDraft)}</textarea>
+            ${
+              state.interviewLoading
+                ? `<button type="button" class="btn btn-danger" id="int-stop-btn">Stop</button>`
+                : `<button type="submit" class="btn btn-primary" id="int-send" ${isRec || isTrans ? "disabled" : ""}>Send</button>`
+            }
+          </div>
+        </form>
+      </div>
+    `;
+
+    // Back button opens theme-consistent exit confirmation modal (never uses window.history.back)
+    qs("#int-back-btn").addEventListener("click", () => {
+      state.interviewModal = { kind: "leave" };
+      renderModal();
+    });
+
+    const stopGen = qs("#int-stop-gen");
+    if (stopGen) stopGen.addEventListener("click", stopInterviewStreamOnly);
+    const stopBtn = qs("#int-stop-btn");
+    if (stopBtn) stopBtn.addEventListener("click", stopInterviewStreamOnly);
+
+    const retryErr = qs("#int-retry-err");
+    if (retryErr && state.lastInterviewRetry) {
+      retryErr.addEventListener("click", () => {
+        const retry = state.lastInterviewRetry;
+        // Remove trailing error bubble before retrying
+        if (session.messages.length && session.messages[session.messages.length - 1].role === "error") {
+          session.messages.pop();
+        }
+        submitInterviewTurn({
+          userMessage: retry.userMessage,
+          reviewRequested: retry.reviewRequested,
+          skipUserEcho: true,
         });
       });
     }
-    const resetAfter = qs("#p-reset-after");
-    if (resetAfter) resetAfter.addEventListener("click", handleResetTimer);
 
-    qs("#p-diff-select").addEventListener("change", async (e) => {
-      const newDiff = e.target.value;
-      const newDur = timer.getDurationForDifficulty(newDiff, state.settings.timers);
-      if (state.context) state.context.difficulty = newDiff;
-      state.timerState = {
-        ...state.timerState,
-        difficulty: newDiff,
-        durationMs: newDur,
-        ...(state.timerState.status === "idle" ? { accumulatedMs: 0 } : {}),
+    const retryTrunc = qs("#int-retry-trunc");
+    if (retryTrunc && state.lastInterviewRetry) {
+      retryTrunc.addEventListener("click", () => {
+        const retry = state.lastInterviewRetry;
+        if (session.messages.length && session.messages[session.messages.length - 1].truncated) {
+          session.messages.pop();
+        }
+        submitInterviewTurn({
+          userMessage: retry.userMessage,
+          reviewRequested: retry.reviewRequested,
+          skipUserEcho: true,
+        });
+      });
+    }
+
+    qs("#int-timer-toggle").addEventListener("click", async () => {
+      if (state.timerState && state.timerState.status === "running") {
+        await handlePauseTimer();
+        session.status = "paused";
+        await persistInterviewSession(session, "paused");
+      } else if (state.timerState && state.timerState.status === "paused") {
+        await handleResumeTimer();
+        session.status = "active";
+        await persistInterviewSession(session, "active");
+      } else {
+        await handleStartTimer();
+        session.status = "active";
+        await persistInterviewSession(session, "active");
+      }
+      renderInterview();
+    });
+
+    const ttsToggle = qs("#int-tts-toggle");
+    if (ttsToggle) {
+      ttsToggle.addEventListener("click", async () => {
+        try {
+          const nextVal = !(state.settings.interview && state.settings.interview.speakResponses);
+          state.settings = await storage.saveSettings({
+            interview: { ...(state.settings.interview || {}), speakResponses: nextVal },
+          });
+          if (state.interviewSession) state.interviewSession.speakResponses = nextVal;
+          const sc = ensureSpeechController();
+          if (sc) sc.setEnabled(nextVal); // immediately calls stop() when muted, never touches mic
+          if (state.activeTab === "interview" && state.interviewActive) renderInterview();
+        } catch (err) {
+          showToast((err && err.message) || "Could not update interviewer voice setting.", "error", 3000);
+        }
+      });
+    }
+
+    qs("#int-end-feedback").addEventListener("click", () => finishInterviewSession("completed"));
+
+    qs("#int-chip-review").addEventListener("click", () => {
+      if (state.interviewLoading) return;
+      submitInterviewTurn({ reviewRequested: true });
+    });
+
+    panel.querySelectorAll("[data-int-chip]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const ta = qs("#int-input");
+        if (!ta) return;
+        const val = chip.getAttribute("data-int-chip") || "";
+        ta.value = val;
+        state.voiceDraft = val;
+        ta.focus();
+      });
+    });
+
+    const pttBtn = qs("#btn-voice-ptt");
+    if (pttBtn) {
+      pttBtn.addEventListener("click", async () => {
+        const rec = ensureVoiceRecorder();
+        if (!rec) return;
+        if (rec.getState() === "recording") {
+          rec.stop();
+        } else {
+          if (speechCtrl) speechCtrl.stop();
+          await rec.start();
+        }
+      });
+    }
+
+    const ta = qs("#int-input");
+    ta.addEventListener("input", () => {
+      state.voiceDraft = ta.value;
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        qs("#int-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+      }
+    });
+
+    qs("#int-composer").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = ta.value.trim();
+      if (!text || state.interviewLoading || state.voiceState === "recording" || state.voiceState === "transcribing") {
+        return;
+      }
+      state.voiceDraft = "";
+      state.voiceDraftFromStt = false;
+      ta.value = "";
+      submitInterviewTurn({ userMessage: text });
+    });
+
+    const listEl = qs("#int-msg-list");
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function renderInterviewReport(panel, session) {
+    const esc = markdown.escapeHTML;
+    const elapsedMs = state.timerState && state.timerState.slug === session.slug
+      ? timer.getElapsedMs(state.timerState)
+      : Math.max(0, Number(session.savedElapsedMs) || (session.endedAt || Date.now()) - session.startedAt);
+    panel.innerHTML = `
+      <div class="panel-scroll">
+        <div class="card">
+          <div class="card-title">
+            <div style="display:flex;align-items:center;gap:7px">
+              <button type="button" class="int-icon-btn" id="rep-back-btn" aria-label="Back to Interview setup" title="Back">${backArrowSvg()}</button>
+              <span>Interview Feedback</span>
+            </div>
+            <span class="badge ${statusBadgeClass(session.status)}">${formatStatusLabel(session.status)}</span>
+          </div>
+          <div class="context-meta" style="margin-bottom:8px">
+            <span class="badge ${diffBadgeClass(session.difficulty)}">${esc(session.difficulty || "Unknown")}</span>
+            <span class="badge">${esc(capitalize(session.persona))}</span>
+            <span class="badge">${esc(session.language)}</span>
+            <span class="badge">${timer.formatDuration(elapsedMs)}</span>
+          </div>
+          <div class="report-disclaimer">
+            AI-generated practice feedback based strictly on observed session evidence — not a validated hiring assessment.
+            ${session.isCodePartial ? "Note: editor code extraction was partial." : ""}
+            ${session.saveTranscript ? "Summary + transcript saved locally." : "Summary saved locally (transcript not stored)."}
+          </div>
+          ${
+            state.interviewLoading
+              ? `<div class="loading-row"><span class="spinner" aria-hidden="true"></span><span>Generating feedback report...</span></div>`
+              : `<div class="md-body">${markdown.renderMarkdown(session.reportMarkdown)}</div>`
+          }
+          <div class="btn-row" style="margin-top:12px">
+            <button type="button" class="btn btn-sm" id="rep-copy">Copy Report</button>
+            <button type="button" class="btn btn-primary btn-sm" id="rep-new">New Interview</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rep-history">Interview History</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    qs("#rep-back-btn").addEventListener("click", () => {
+      state.interviewSession = null;
+      state.interviewActive = false;
+      renderHeader();
+      renderInterview();
+    });
+    qs("#rep-copy").addEventListener("click", async () => {
+      const ok = await copyText(session.reportMarkdown);
+      showToast(ok ? "Feedback report copied." : "Copy failed.", ok ? "success" : "error", 2000);
+    });
+    qs("#rep-new").addEventListener("click", () => {
+      state.interviewSession = null;
+      startInterviewSession();
+    });
+    qs("#rep-history").addEventListener("click", () => {
+      state.interviewSession = null;
+      state.interviewActive = false;
+      switchTab("progress");
+    });
+  }
+
+  function scheduleInterviewStreamPaint() {
+    if (interviewRafId != null) return;
+    interviewRafId = requestAnimationFrame(() => {
+      interviewRafId = null;
+      const bodyEl = qs("#int-streaming-body");
+      if (bodyEl && state.interviewLoading) {
+        const clean = interviewEngine.parseStageDirective(state.interviewStreamingText).cleanText;
+        bodyEl.innerHTML = markdown.renderMarkdown(clean);
+        const listEl = qs("#int-msg-list");
+        if (listEl) listEl.scrollTop = listEl.scrollHeight;
+      }
+    });
+  }
+
+  async function executeInterviewAI(action, opts = {}) {
+    if (state.interviewLoading) return;
+    const session = state.interviewSession;
+    if (!session) return;
+
+    refreshExtractedContext(true);
+    const ctx = getEffectiveContext();
+    const effectiveCtx = { ...ctx, language: session.language || ctx.language };
+
+    const reqPayload = {
+      action,
+      context: effectiveCtx,
+      settings: state.settings,
+      history: opts.history || [],
+      userMessage: opts.userMessage || "",
+      meta: opts.meta || {},
+      forceNew: true,
+    };
+
+    state.interviewLoading = true;
+    state.interviewStreamingText = "";
+    const reqId = `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    activeInterviewRequestId = reqId;
+    renderInterview();
+
+    let settled = false;
+    const clearWatchdog = () => {
+      if (interviewWatchdogTimer) {
+        clearTimeout(interviewWatchdogTimer);
+        interviewWatchdogTimer = null;
+      }
+    };
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      if (interviewRafId != null) {
+        cancelAnimationFrame(interviewRafId);
+        interviewRafId = null;
+      }
+      activeInterviewRequestId = null;
+      state.interviewLoading = false;
+      state.interviewStreamingText = "";
+      if (typeof opts.onDone === "function") opts.onDone(res);
+    };
+
+    // Safety watchdog guarantees loading state always terminates even if SW suspends
+    const watchdogMs = action === ACTIONS.INTERVIEW_FEEDBACK ? 32000 : 28000;
+    interviewWatchdogTimer = setTimeout(() => {
+      if (settled) return;
+      const partial = state.interviewStreamingText || "";
+      if (streamPort) {
+        try {
+          streamPort.postMessage({ type: "cancel", requestId: reqId });
+        } catch (_) {
+          // Ignore
+        }
+      }
+      finish(
+        partial.trim()
+          ? { ok: true, content: partial.trim(), truncated: true, error: "Response timed out midway." }
+          : { ok: false, error: "Request timed out. Please retry — your conversation is saved." },
+      );
+    }, watchdogMs);
+
+    const port = ensureStreamPort();
+    if (port && action !== ACTIONS.INTERVIEW_FEEDBACK) {
+      const onMsg = (msg) => {
+        if (!msg || msg.requestId !== reqId) return;
+        if (msg.type === "chunk") {
+          state.interviewStreamingText = msg.text || "";
+          scheduleInterviewStreamPaint();
+          return;
+        }
+        if (msg.type === "done") {
+          port.onMessage.removeListener(onMsg);
+          finish({ ...msg, ok: true });
+          return;
+        }
+        if (msg.type === "stopped") {
+          port.onMessage.removeListener(onMsg);
+          finish({ ...msg, ok: false, stopped: true });
+          return;
+        }
+        if (msg.type === "error") {
+          port.onMessage.removeListener(onMsg);
+          finish({ ok: false, error: msg.error });
+        }
       };
-      await storage.saveTimerForProblem(state.slug, state.timerState);
-      if (state.timerState.status === "running") syncBackgroundAlarm();
-      updateTimerDisplayOnly();
-      renderPractice();
-      showToast(`Timer updated for ${newDiff} (${Math.round(newDur / 60000)} min).`, "info", 2200);
-    });
+      port.onMessage.addListener(onMsg);
+      try {
+        port.postMessage({ type: "start", requestId: reqId, payload: reqPayload });
+        return;
+      } catch (_) {
+        port.onMessage.removeListener(onMsg);
+      }
+    }
 
-    qs("#p-autostart").addEventListener("change", async (e) => {
-      state.settings = await storage.saveSettings({ autoStartTimer: e.target.checked });
-      showToast(e.target.checked ? "Auto-start enabled." : "Auto-start disabled.", "info", 2000);
+    const res = await sendRuntimeMessage({ type: T.AI_REQUEST, payload: reqPayload });
+    finish(res);
+  }
+
+  function submitInterviewTurn({ userMessage = "", reviewRequested = false, skipUserEcho = false }) {
+    const session = state.interviewSession;
+    if (!session || state.interviewLoading) return;
+
+    refreshExtractedContext(true);
+    const ctx = getEffectiveContext();
+    const change = interviewEngine.computeCodeChangeSummary(session.lastCodeSnapshot, ctx.code);
+    session.lastCodeSnapshot = ctx.code || "";
+    session.isCodePartial = Boolean(ctx.isCodePartial);
+
+    const userText = reviewRequested
+      ? "Please review my current code."
+      : String(userMessage || "").trim();
+    if (!userText && !skipUserEcho) return;
+
+    state.lastInterviewRetry = { userMessage: userText, reviewRequested };
+
+    if (!skipUserEcho) {
+      session.messages.push({
+        id: `im-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: "user",
+        content: userText,
+        stage: session.stage,
+        timestamp: Date.now(),
+      });
+      session.turnsCount++;
+    }
+
+    const historyForModel = session.messages
+      .filter((m) => m.role === "user" || m.role === "assistant")
+      .slice(0, skipUserEcho ? undefined : -1);
+
+    const wasResumed = Boolean(session.resumed);
+    if (session.resumed) session.resumed = false;
+
+    executeInterviewAI(ACTIONS.INTERVIEW_TURN, {
+      history: historyForModel,
+      userMessage: userText,
+      meta: {
+        persona: session.persona,
+        language: session.language,
+        stage: session.stage,
+        codeChangeSummary: change.summary,
+        reviewRequested,
+        isResume: wasResumed,
+        isCodePartial: session.isCodePartial,
+        elapsedMs: timer.getElapsedMs(state.timerState),
+        durationMs: state.timerState ? state.timerState.durationMs : session.durationMs,
+      },
+      onDone: async (res) => {
+        if (state.interviewSession !== session) return;
+        if (!res || (!res.ok && !res.stopped)) {
+          // Restore unsent user draft only if it wasn't already echoed into messages
+          if (!reviewRequested && skipUserEcho) state.voiceDraft = userText;
+          session.messages.push({
+            id: `im-err-${Date.now()}`,
+            role: "error",
+            content: (res && res.error) || "Interviewer request failed. Your conversation is preserved — click Retry.",
+            timestamp: Date.now(),
+          });
+          showToast((res && res.error) || "Interview turn failed.", "error", 4500);
+          await persistInterviewSession(session, session.status === "paused" ? "paused" : "active");
+          renderInterview();
+          return;
+        }
+        const raw = String(res.content || "").trim();
+        const { cleanText, nextStage } = interviewEngine.parseStageDirective(raw);
+        if (nextStage && !res.stopped && !res.truncated) {
+          session.stage = interviewEngine.resolveSafeStage(session.stage, nextStage);
+        }
+        if (cleanText) {
+          const isTruncated = Boolean(res.truncated);
+          session.messages.push({
+            id: `im-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: "assistant",
+            content: cleanText,
+            stage: session.stage,
+            truncated: isTruncated,
+            metaInfo: {
+              provider: res.provider,
+              providerLabel: res.providerLabel,
+              latencyMs: res.latencyMs,
+            },
+            timestamp: Date.now(),
+          });
+          if (!isTruncated && !res.stopped) {
+            state.lastInterviewRetry = null;
+          }
+          const sc = ensureSpeechController();
+          const speakOn = Boolean(state.settings.interview && state.settings.interview.speakResponses);
+          if (sc && speakOn && !res.stopped && !isTruncated) {
+            sc.setEnabled(true);
+            sc.speak(interviewEngine.toSpokenText(cleanText));
+          }
+        }
+        // Auto-save after every completed conversation turn (respecting transcript consent)
+        await persistInterviewSession(session, session.status === "paused" ? "paused" : "active");
+        renderInterview();
+      },
     });
+  }
+
+  async function finishInterviewSession(reason = "completed") {
+    const session = state.interviewSession;
+    if (!session || session.feedbackInFlight) return;
+    if (session.feedbackGenerated) {
+      state.interviewActive = false;
+      renderHeader();
+      renderInterview();
+      return;
+    }
+    session.feedbackInFlight = true;
+    stopInterviewMedia();
+    session.status = reason;
+    session.endedAt = Date.now();
+    session.stage = "feedback";
+    state.interviewActive = false;
+
+    if (state.timerState && (state.timerState.status === "running" || state.timerState.status === "paused")) {
+      state.timerState = reason === "timed_out"
+        ? timer.markTimedOut(state.timerState)
+        : timer.completeTimer(state.timerState);
+      await recordSessionOnce(reason === "timed_out" ? "timed_out" : "completed");
+      await storage.saveTimerForProblem(state.slug, state.timerState);
+      syncBackgroundAlarm();
+    }
+
+    session.savedElapsedMs = state.timerState && state.timerState.slug === session.slug
+      ? timer.getElapsedMs(state.timerState)
+      : Math.max(0, session.endedAt - session.startedAt);
+    session.reportMarkdown = "Generating your structured feedback report...";
+    renderHeader();
+    renderInterview();
+
+    const historyForReport = session.messages.filter(
+      (m) => m.role === "user" || m.role === "assistant",
+    );
+
+    executeInterviewAI(ACTIONS.INTERVIEW_FEEDBACK, {
+      history: historyForReport,
+      meta: {
+        persona: session.persona,
+        language: session.language,
+        stage: session.stage,
+        endReason: reason,
+        isCodePartial: Boolean(session.isCodePartial),
+        elapsedMs: session.savedElapsedMs,
+        durationMs: session.durationMs,
+      },
+      onDone: async (res) => {
+        session.feedbackInFlight = false;
+        if (state.interviewSession !== session) return;
+        const okReport = res && res.ok && res.content;
+        const reportText = okReport
+          ? interviewEngine.parseStageDirective(res.content).cleanText
+          : `### Feedback Unavailable\n- ${(res && res.error) || "Could not generate report right now. No feedback was fabricated."}`;
+        session.reportMarkdown = reportText;
+        session.feedbackGenerated = Boolean(okReport);
+        await persistInterviewSession(session, reason);
+        renderInterview();
+      },
+    });
+  }
+
+  function exitInterviewEarly() {
+    state.interviewModal = { kind: "leave" };
+    renderModal();
   }
 
   // ---------- Progress Tab ----------
@@ -1082,7 +2219,7 @@
             `;
           })
           .join("")
-      : `<div class="empty-state" style="padding:14px 8px"><p>No matching practice sessions yet. Complete a session in Practice to track progress.</p></div>`;
+      : `<div class="empty-state" style="padding:14px 8px"><p>No matching sessions yet. Complete a timed session or interview to track progress.</p></div>`;
 
     panel.innerHTML = `
       <div class="panel-scroll">
@@ -1118,6 +2255,79 @@
               `,
             )
             .join("")}
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Interview History (${state.interviewHistory.length})</span>
+            <button type="button" class="btn btn-danger btn-sm" id="prog-int-clear" ${state.interviewHistory.length === 0 ? "disabled" : ""}>
+              ${state.confirmClearInterviews ? "Confirm?" : "Clear All"}
+            </button>
+          </div>
+          ${
+            state.interviewHistory.length
+              ? state.interviewHistory
+                  .slice(0, 30)
+                  .map((item) => {
+                    const isOpen = state.expandedInterviewId === item.id;
+                    const viewMode = state.historyViewMode[item.id] || (item.transcriptSaved ? "conversation" : "feedback");
+                    const dateStr = new Date(item.createdAt || Date.now()).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                    });
+                    const isUnfinished = item.status === "paused" || item.status === "active";
+                    return `
+                      <div class="history-item">
+                        <div class="history-head">
+                          <div>
+                            <div class="history-title">${esc(item.title)}</div>
+                            <div class="history-meta">
+                              <span class="badge ${diffBadgeClass(item.difficulty)}">${esc(item.difficulty || "Unknown")}</span>
+                              <span class="badge ${statusBadgeClass(item.status)}">${formatStatusLabel(item.status)}</span>
+                              <span>${esc(item.language || "C++")}</span>
+                              <span>&middot;</span>
+                              <span>${esc(capitalize(item.persona))}</span>
+                              <span>&middot;</span>
+                              <span>${timer.formatDuration(item.elapsedMs)}</span>
+                              <span>&middot;</span>
+                              <span>${esc(dateStr)}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <div class="btn-row" style="margin-top:7px">
+                          <button type="button" class="btn btn-ghost btn-sm" data-hist-conv="${esc(item.id)}">View Conversation</button>
+                          <button type="button" class="btn btn-ghost btn-sm" data-hist-fb="${esc(item.id)}">View Feedback</button>
+                          ${isUnfinished ? `<button type="button" class="btn btn-primary btn-sm" data-hist-resume="${esc(item.id)}">Resume</button>` : ""}
+                          <button type="button" class="btn btn-danger btn-sm" data-hist-del="${esc(item.id)}" aria-label="Delete interview">Delete</button>
+                        </div>
+                        ${
+                          isOpen
+                            ? `<div class="history-detail">
+                                ${
+                                  viewMode === "conversation"
+                                    ? item.transcriptSaved && Array.isArray(item.transcript) && item.transcript.length
+                                      ? `<div class="hist-chat-list">
+                                          ${item.transcript
+                                            .map(
+                                              (t) => `<div class="hist-bubble ${t.role === "user" ? "user" : "assistant"}">
+                                                <div class="hist-bubble-role">${t.role === "user" ? "You" : "Interviewer"}</div>
+                                                <div>${t.role === "user" ? esc(t.content).replace(/\n/g, "<br />") : markdown.renderMarkdown(t.content)}</div>
+                                              </div>`,
+                                            )
+                                            .join("")}
+                                        </div>`
+                                      : `<div class="field-hint">Conversation transcript was not saved for this session. Enable <strong>Save transcript locally</strong> in Interview setup to store and view full chat history.</div>`
+                                    : `<div class="md-body">${markdown.renderMarkdown(item.summaryMarkdown || "No feedback report generated yet.")}</div>`
+                                }
+                              </div>`
+                            : ""
+                        }
+                      </div>
+                    `;
+                  })
+                  .join("")
+              : `<div class="empty-state" style="padding:14px 8px"><p>No interviews yet. Start a mock interview in the Interview tab to build your history.</p></div>`
+          }
         </div>
 
         <div class="card">
@@ -1185,6 +2395,62 @@
       showToast("Progress history cleared.", "info", 2200);
       renderProgress();
     });
+
+    // Interview History controls
+    panel.querySelectorAll("[data-hist-conv]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.histConv;
+        const already = state.expandedInterviewId === id && state.historyViewMode[id] === "conversation";
+        state.expandedInterviewId = already ? null : id;
+        state.historyViewMode[id] = "conversation";
+        renderProgress();
+      });
+    });
+
+    panel.querySelectorAll("[data-hist-fb]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.histFb;
+        const already = state.expandedInterviewId === id && state.historyViewMode[id] === "feedback";
+        state.expandedInterviewId = already ? null : id;
+        state.historyViewMode[id] = "feedback";
+        renderProgress();
+      });
+    });
+
+    panel.querySelectorAll("[data-hist-resume]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.histResume;
+        const found = state.interviewHistory.find((it) => it && it.id === id);
+        if (found) resumeInterviewRecord(found);
+      });
+    });
+
+    panel.querySelectorAll("[data-hist-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.histDel;
+        state.interviewHistory = await storage.deleteInterview(id);
+        if (state.expandedInterviewId === id) state.expandedInterviewId = null;
+        showToast("Interview deleted.", "info", 1800);
+        renderProgress();
+      });
+    });
+
+    const clearIntsBtn = qs("#prog-int-clear");
+    if (clearIntsBtn) {
+      clearIntsBtn.addEventListener("click", async () => {
+        if (!state.confirmClearInterviews) {
+          state.confirmClearInterviews = true;
+          renderProgress();
+          return;
+        }
+        await storage.clearInterviews();
+        state.interviewHistory = [];
+        state.expandedInterviewId = null;
+        state.confirmClearInterviews = false;
+        showToast("Interview history cleared.", "info", 2000);
+        renderProgress();
+      });
+    }
   }
 
   // ---------- Settings Tab ----------
@@ -1401,20 +2667,30 @@
         };
       }
       const consentEl = qs("#set-openai-consent");
+      const langEl = qs("#set-lang");
+      const hintDepthEl = qs("#set-hint-depth");
+      const lengthEl = qs("#set-length");
+      const styleEl = qs("#set-style");
+      const strictEl = qs("#set-strict");
+      const tEasyEl = qs("#set-t-easy");
+      const tMedEl = qs("#set-t-med");
+      const tHardEl = qs("#set-t-hard");
+      const autoStartEl = qs("#set-autostart");
+      const saveHistEl = qs("#set-save-hist");
       return {
-        preferredLanguage: qs("#set-lang").value,
-        hintDepth: qs("#set-hint-depth").value,
-        responseLength: qs("#set-length").value,
-        teachingStyle: qs("#set-style").value,
-        interviewerStrictness: qs("#set-strict").value,
+        preferredLanguage: langEl ? langEl.value : state.settings.preferredLanguage,
+        hintDepth: hintDepthEl ? hintDepthEl.value : state.settings.hintDepth,
+        responseLength: lengthEl ? lengthEl.value : state.settings.responseLength,
+        teachingStyle: styleEl ? styleEl.value : state.settings.teachingStyle,
+        interviewerStrictness: strictEl ? strictEl.value : state.settings.interviewerStrictness,
         timers: {
-          easy: Number(qs("#set-t-easy").value) || 15,
-          medium: Number(qs("#set-t-med").value) || 30,
-          hard: Number(qs("#set-t-hard").value) || 45,
+          easy: Number(tEasyEl ? tEasyEl.value : state.settings.timers.easy) || 15,
+          medium: Number(tMedEl ? tMedEl.value : state.settings.timers.medium) || 30,
+          hard: Number(tHardEl ? tHardEl.value : state.settings.timers.hard) || 45,
         },
-        autoStartTimer: qs("#set-autostart").checked,
-        saveHistory: qs("#set-save-hist").checked,
-        allowPaidOpenAI: consentEl ? consentEl.checked : false,
+        autoStartTimer: autoStartEl ? autoStartEl.checked : Boolean(state.settings.autoStartTimer),
+        saveHistory: saveHistEl ? saveHistEl.checked : Boolean(state.settings.saveHistory),
+        allowPaidOpenAI: consentEl ? consentEl.checked : Boolean(state.settings.allowPaidOpenAI),
         providers,
       };
     }
@@ -1536,6 +2812,12 @@
           state.streamingText = "";
           activeRequestId = null;
           renderMentor();
+        }
+        if (state.interviewLoading && activeInterviewRequestId) {
+          state.interviewLoading = false;
+          state.interviewStreamingText = "";
+          activeInterviewRequestId = null;
+          if (state.activeTab === "interview") renderInterview();
         }
       });
     } catch (_) {
@@ -1774,11 +3056,109 @@
   }
 
   // ---------- Interview & Timer Actions ----------
-  function startInterviewSession() {
+  async function startInterviewSession() {
+    stopInterviewMedia();
+    refreshExtractedContext(true);
+    const ctx = getEffectiveContext();
+    const prefs = state.settings.interview || constants.DEFAULT_SETTINGS.interview;
+    const diffKnown = ["Easy", "Medium", "Hard"].includes(ctx.difficulty);
+    const durationMs =
+      prefs.durationMode === "custom"
+        ? Math.max(5, Math.min(120, Number(prefs.customDurationMin) || 30)) * 60 * 1000
+        : timer.getDurationForDifficulty(diffKnown ? ctx.difficulty : "Medium", state.settings.timers);
+
+    state.interviewSession = interviewEngine.createInterviewSession({
+      slug: state.slug,
+      title: ctx.title,
+      difficulty: ctx.difficulty || "",
+      language: ctx.language || state.settings.preferredLanguage || "C++",
+      persona: prefs.persona || "realistic",
+      inputMode: prefs.inputMode || "text",
+      speakResponses: Boolean(prefs.speakResponses),
+      saveTranscript: Boolean(prefs.saveTranscript),
+      durationMs,
+      initialCode: ctx.code || "",
+    });
     state.interviewActive = true;
-    state.messages = [];
+    state.voiceDraft = "";
+    state.voiceDraftFromStt = false;
+    state.voiceError = "";
+
+    const sc = ensureSpeechController();
+    if (sc) sc.setEnabled(state.interviewSession.speakResponses);
+
+    // Reuse existing timer engine — never create a duplicate timer
+    if (!state.timerState) {
+      state.timerState = timer.createTimerState({
+        slug: state.slug,
+        title: ctx.title,
+        difficulty: diffKnown ? ctx.difficulty : "Medium",
+        mode: "interview",
+        durationMs,
+      });
+    } else {
+      state.timerState = timer.resetTimer(state.timerState, durationMs);
+    }
+    state.timerState = timer.startTimer(state.timerState);
+    await storage.saveTimerForProblem(state.slug, state.timerState);
+    syncBackgroundAlarm();
+
+    state.activeTab = "interview";
+    renderTabs();
     renderHeader();
-    executeAI(ACTIONS.INTERVIEW_START, { label: "Interviewer" });
+    renderInterview();
+
+    executeInterviewAI(ACTIONS.INTERVIEW_START, {
+      meta: {
+        persona: state.interviewSession.persona,
+        language: state.interviewSession.language,
+        stage: "introduction",
+        elapsedMs: 0,
+        durationMs,
+      },
+      onDone: async (res) => {
+        const session = state.interviewSession;
+        if (!session) return;
+        if (!res || (!res.ok && !res.stopped)) {
+          session.messages.push({
+            id: `im-err-${Date.now()}`,
+            role: "error",
+            content: (res && res.error) || "Could not start the interview. Check your API connection in Settings.",
+            timestamp: Date.now(),
+          });
+          showToast((res && res.error) || "Could not start interview.", "error", 4500);
+          renderInterview();
+          return;
+        }
+        const { cleanText, nextStage } = interviewEngine.parseStageDirective(res.content || "");
+        if (nextStage && !res.stopped) {
+          session.stage = interviewEngine.resolveSafeStage(session.stage, nextStage);
+        }
+        if (cleanText) {
+          session.messages.push({
+            id: `im-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: "assistant",
+            content: cleanText,
+            stage: session.stage,
+            truncated: Boolean(res.truncated),
+            metaInfo: {
+              provider: res.provider,
+              providerLabel: res.providerLabel,
+              latencyMs: res.latencyMs,
+            },
+            timestamp: Date.now(),
+          });
+          const sp = ensureSpeechController();
+          const speakOn = Boolean(state.settings.interview && state.settings.interview.speakResponses);
+          if (sp && speakOn && !res.stopped && !res.truncated) {
+            sp.setEnabled(true);
+            sp.speak(interviewEngine.toSpokenText(cleanText));
+          }
+        }
+        await persistInterviewSession(session, "active");
+        renderInterview();
+      },
+    });
   }
 
   function syncBackgroundAlarm() {
@@ -1876,6 +3256,11 @@
       },
     });
     showToast("Time's up! Review your solution or get feedback.", "warning", 5000);
+    if (state.interviewActive && state.interviewSession) {
+      finishInterviewSession("timed_out");
+      return;
+    }
+    stopInterviewMedia();
     renderHeader();
     renderActivePanel();
   }
@@ -1899,13 +3284,39 @@
       cancelWaitReady = null;
     }
 
+    if (state.interviewActive && state.interviewSession && state.interviewSession.status === "active") {
+      const prevSession = state.interviewSession;
+      stopInterviewMedia();
+      prevSession.status = "paused";
+      if (state.timerState && state.timerState.slug === prevSession.slug && state.timerState.status === "running") {
+        state.timerState = timer.pauseTimer(state.timerState);
+        storage.saveTimerForProblem(prevSession.slug, state.timerState).catch(() => {});
+      }
+      if (state.timerState && state.timerState.slug === prevSession.slug) {
+        prevSession.savedElapsedMs = timer.getElapsedMs(state.timerState);
+        prevSession.savedRemainingMs = timer.getRemainingMs(state.timerState);
+      }
+      persistInterviewSession(prevSession, "paused").catch(() => {});
+    } else {
+      stopInterviewMedia();
+    }
+    // Every newly opened problem starts closed with only the floating LeetAI button visible
     state.slug = slug;
+    state.isOpen = false;
+    state.activeTab = "mentor";
     state.context = null; // Clear previous problem context so stale difficulty/title never lingers
     state.manualOverride = null;
     state.showContextDrawer = false;
+    state.interviewActive = false;
+    state.interviewSession = null;
+    state.interviewModal = null;
+    state.voiceDraft = "";
+    state.voiceDraftFromStt = false;
+    state.voiceError = "";
     state.hintsUsed = 0;
     state.loading = false;
     updateOpenState();
+    renderAll();
 
     cancelWaitReady = navigation.waitForProblemReady(async () => {
       if (state.slug !== slug) return;
@@ -2021,7 +3432,7 @@
     if (message.type === T.START_INTERVIEW) {
       if (state.slug) {
         setSidebarOpen(true);
-        switchTab("mentor");
+        switchTab("interview");
         startInterviewSession();
         sendResponse({ ok: true });
       } else {
@@ -2058,8 +3469,13 @@
         state.timerState = payload.timer;
         recordSessionOnce("timed_out").then(() => {
           showToast("Time's up! Review your solution or get feedback.", "warning", 5000);
-          renderHeader();
-          renderActivePanel();
+          if (state.interviewActive && state.interviewSession) {
+            finishInterviewSession("timed_out");
+          } else {
+            stopInterviewMedia();
+            renderHeader();
+            renderActivePanel();
+          }
         });
       }
       sendResponse({ ok: true });
@@ -2073,8 +3489,10 @@
   async function init() {
     state.settings = await storage.getSettings();
     state.sessions = await storage.getSessions();
-    state.activeTab = state.settings.sidebar.activeTab || "mentor";
-    state.isOpen = Boolean(state.settings.sidebar.isOpen);
+    state.interviewHistory = await storage.getInterviews();
+    // Always start closed and default to the Mentor tab on load (never auto-restore previous open/tab state)
+    state.activeTab = "mentor";
+    state.isOpen = false;
 
     await mountUI();
     refreshApiStatus();
@@ -2084,6 +3502,12 @@
     handleUrlChange(location.href);
 
     window.addEventListener("beforeunload", () => {
+      if (state.interviewActive && state.interviewSession && state.interviewSession.status === "active") {
+        // Persist paused state synchronously best-effort before unload
+        pauseInterviewSession({ silent: true, keepActiveView: true });
+      } else {
+        stopInterviewMedia();
+      }
       if (navWatcher) navWatcher.destroy();
       if (tickInterval) clearInterval(tickInterval);
     });

@@ -40,9 +40,11 @@
         "shared/constants.js",
         "shared/storage.js",
         "shared/markdown.js",
+        "shared/interview-engine.js",
         "content/extractor.js",
         "content/navigation.js",
         "content/timer.js",
+        "content/voice.js",
         "content/content.js"
       ],
       "run_at": "document_idle"

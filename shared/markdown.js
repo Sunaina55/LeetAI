@@ -354,8 +354,11 @@
             i++;
           }
 
-          // Render Possible Topics list as compact pill tags
-          if (lastHeading.includes("possible topic")) {
+          // Render Possible / Recommended Practice Topics list as compact pill tags
+          if (
+            lastHeading.includes("possible topic") ||
+            lastHeading.includes("practice topic")
+          ) {
             const expanded = items.flatMap((it) =>
               it.includes(",") && it.length < 120
                 ? it.split(",").map((s) => s.trim()).filter(Boolean)
