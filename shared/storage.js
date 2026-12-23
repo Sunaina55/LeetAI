@@ -452,6 +452,236 @@
     await storageSet(constants.STORAGE_KEYS.INTERVIEWS, []);
   }
 
+  // ---------- Analytics, Mistake Journal & Revision List ----------
+  function todayKey(ts = Date.now()) {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  }
+
+  function createEmptyProblemAnalytics(slug, meta = {}) {
+    return {
+      slug: String(slug || "").toLowerCase(),
+      title: meta.title || slug || "LeetCode Problem",
+      difficulty: ["Easy", "Medium", "Hard"].includes(meta.difficulty) ? meta.difficulty : "",
+      language: meta.language || "",
+      topics: Array.isArray(meta.topics) ? meta.topics.slice(0, 12) : [],
+      counts: { get_hint: 0, next_line: 0, analyze_code: 0, test_cases: 0, chat: 0 },
+      accepted: false,
+      acceptedAt: null,
+      acceptedElapsedMs: 0,
+      practiced: false,
+      lastActiveAt: 0,
+    };
+  }
+
+  async function getAnalytics() {
+    const raw = await storageGet(constants.STORAGE_KEYS.ANALYTICS);
+    if (!raw || typeof raw !== "object") {
+      return { problems: {}, activeDays: [] };
+    }
+    return {
+      problems: raw.problems && typeof raw.problems === "object" ? raw.problems : {},
+      activeDays: Array.isArray(raw.activeDays) ? raw.activeDays : [],
+    };
+  }
+
+  function touchActiveDay(data, ts = Date.now()) {
+    const k = todayKey(ts);
+    if (!data.activeDays.includes(k)) {
+      data.activeDays.push(k);
+      if (data.activeDays.length > 400) data.activeDays = data.activeDays.slice(-400);
+    }
+  }
+
+  function mergeProblemMeta(entry, meta = {}) {
+    if (meta.title) entry.title = meta.title;
+    if (["Easy", "Medium", "Hard"].includes(meta.difficulty)) entry.difficulty = meta.difficulty;
+    if (meta.language) entry.language = meta.language;
+    if (Array.isArray(meta.topics) && meta.topics.length > 0) {
+      const seen = new Set(entry.topics.map((t) => String(t).toLowerCase()));
+      for (const t of meta.topics) {
+        const clean = String(t || "").trim();
+        if (!clean) continue;
+        if (seen.has(clean.toLowerCase())) continue;
+        seen.add(clean.toLowerCase());
+        entry.topics.push(clean);
+        if (entry.topics.length >= 12) break;
+      }
+    }
+  }
+
+  async function recordAssistance(slug, action, meta = {}) {
+    const key = String(slug || "").toLowerCase();
+    if (!key || !["get_hint", "next_line", "analyze_code", "test_cases", "chat"].includes(action)) {
+      return null;
+    }
+    const data = await getAnalytics();
+    const entry = data.problems[key] || createEmptyProblemAnalytics(key, meta);
+    if (!entry.counts) {
+      entry.counts = { get_hint: 0, next_line: 0, analyze_code: 0, test_cases: 0, chat: 0 };
+    }
+    entry.counts[action] = (Number(entry.counts[action]) || 0) + 1;
+    entry.practiced = true;
+    const now = Date.now();
+    entry.lastActiveAt = now;
+    mergeProblemMeta(entry, meta);
+    touchActiveDay(data, now);
+    data.problems[key] = entry;
+    await storageSet(constants.STORAGE_KEYS.ANALYTICS, data);
+    return data;
+  }
+
+  async function recordProblemTopics(slug, topics, meta = {}) {
+    const key = String(slug || "").toLowerCase();
+    if (!key || !Array.isArray(topics) || topics.length === 0) return null;
+    const data = await getAnalytics();
+    const entry = data.problems[key] || createEmptyProblemAnalytics(key, meta);
+    mergeProblemMeta(entry, { ...meta, topics });
+    data.problems[key] = entry;
+    await storageSet(constants.STORAGE_KEYS.ANALYTICS, data);
+    return data;
+  }
+
+  async function recordAcceptedSubmission(slug, meta = {}) {
+    const key = String(slug || "").toLowerCase();
+    if (!key) return null;
+    const data = await getAnalytics();
+    const entry = data.problems[key] || createEmptyProblemAnalytics(key, meta);
+    const alreadyAccepted = Boolean(entry.accepted);
+    const now = Date.now();
+    entry.accepted = true;
+    entry.practiced = true;
+    if (!alreadyAccepted) {
+      entry.acceptedAt = now;
+      if (Number(meta.elapsedMs) > 0) {
+        entry.acceptedElapsedMs = Math.round(Number(meta.elapsedMs));
+      }
+    }
+    entry.lastActiveAt = now;
+    mergeProblemMeta(entry, meta);
+    touchActiveDay(data, now);
+    data.problems[key] = entry;
+    await storageSet(constants.STORAGE_KEYS.ANALYTICS, data);
+    return { data, newlySolved: !alreadyAccepted };
+  }
+
+  async function clearAnalytics() {
+    await storageSet(constants.STORAGE_KEYS.ANALYTICS, { problems: {}, activeDays: [] });
+  }
+
+  async function getJournalEntries() {
+    const raw = await storageGet(constants.STORAGE_KEYS.JOURNAL);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  async function saveJournalEntry(entry) {
+    if (!entry || typeof entry !== "object") return null;
+    const mistake = String(entry.mistake || "").trim();
+    if (!mistake) return null;
+    const list = await getJournalEntries();
+    const now = Date.now();
+    const record = {
+      id: entry.id || `mj-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      slug: String(entry.slug || "unknown").toLowerCase(),
+      title: String(entry.title || "Untitled Problem").trim().slice(0, 140),
+      topic: String(entry.topic || "").trim().slice(0, 60),
+      mistake: mistake.slice(0, 600),
+      lesson: String(entry.lesson || "").trim().slice(0, 600),
+      notes: String(entry.notes || "").trim().slice(0, 800),
+      resolved: Boolean(entry.resolved),
+      createdAt: entry.createdAt || now,
+      updatedAt: now,
+    };
+    const idx = list.findIndex((it) => it && it.id === record.id);
+    if (idx >= 0) {
+      record.createdAt = list[idx].createdAt || record.createdAt;
+      list[idx] = record;
+    } else {
+      list.unshift(record);
+    }
+    const maxItems = constants.MAX_JOURNAL_ENTRIES || 200;
+    if (list.length > maxItems) list.length = maxItems;
+    await storageSet(constants.STORAGE_KEYS.JOURNAL, list);
+    return record;
+  }
+
+  async function deleteJournalEntry(id) {
+    if (!id) return [];
+    const list = await getJournalEntries();
+    const next = list.filter((it) => it && it.id !== id);
+    await storageSet(constants.STORAGE_KEYS.JOURNAL, next);
+    return next;
+  }
+
+  async function clearJournalEntries() {
+    await storageSet(constants.STORAGE_KEYS.JOURNAL, []);
+  }
+
+  async function getRevisions() {
+    const raw = await storageGet(constants.STORAGE_KEYS.REVISIONS);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  async function saveRevision(item) {
+    if (!item || !item.slug) return null;
+    const slug = String(item.slug).toLowerCase();
+    const list = await getRevisions();
+    const now = Date.now();
+    const rawUrl = String(item.url || "").trim();
+    const safeUrl = /^https:\/\/leetcode\.com\/problems\//i.test(rawUrl)
+      ? rawUrl
+      : `https://leetcode.com/problems/${slug}/`;
+    const record = {
+      slug,
+      title: String(item.title || slug).trim().slice(0, 140),
+      url: safeUrl,
+      difficulty: ["Easy", "Medium", "Hard"].includes(item.difficulty) ? item.difficulty : "Unknown",
+      topics: Array.isArray(item.topics) ? item.topics.slice(0, 8) : [],
+      notes: String(item.notes || "").trim().slice(0, 500),
+      completed: Boolean(item.completed),
+      createdAt: item.createdAt || now,
+      updatedAt: now,
+    };
+    const idx = list.findIndex((it) => it && String(it.slug).toLowerCase() === slug);
+    if (idx >= 0) {
+      record.createdAt = list[idx].createdAt || record.createdAt;
+      if (!item.notes && list[idx].notes && item.preserveNotes) {
+        record.notes = list[idx].notes;
+      }
+      list[idx] = record;
+    } else {
+      list.unshift(record);
+    }
+    const maxItems = constants.MAX_REVISIONS || 200;
+    if (list.length > maxItems) list.length = maxItems;
+    await storageSet(constants.STORAGE_KEYS.REVISIONS, list);
+    return record;
+  }
+
+  async function toggleRevisionCompleted(slug) {
+    const key = String(slug || "").toLowerCase();
+    const list = await getRevisions();
+    const idx = list.findIndex((it) => it && String(it.slug).toLowerCase() === key);
+    if (idx >= 0) {
+      list[idx].completed = !list[idx].completed;
+      list[idx].updatedAt = Date.now();
+      await storageSet(constants.STORAGE_KEYS.REVISIONS, list);
+    }
+    return list;
+  }
+
+  async function deleteRevision(slug) {
+    const key = String(slug || "").toLowerCase();
+    const list = await getRevisions();
+    const next = list.filter((it) => it && String(it.slug).toLowerCase() !== key);
+    await storageSet(constants.STORAGE_KEYS.REVISIONS, next);
+    return next;
+  }
+
+  async function clearRevisions() {
+    await storageSet(constants.STORAGE_KEYS.REVISIONS, []);
+  }
+
   function computeStats(sessions) {
     const list = Array.isArray(sessions) ? sessions : [];
     const total = list.length;
@@ -522,6 +752,20 @@
     saveInterview,
     deleteInterview,
     clearInterviews,
+    getAnalytics,
+    recordAssistance,
+    recordProblemTopics,
+    recordAcceptedSubmission,
+    clearAnalytics,
+    getJournalEntries,
+    saveJournalEntry,
+    deleteJournalEntry,
+    clearJournalEntries,
+    getRevisions,
+    saveRevision,
+    toggleRevisionCompleted,
+    deleteRevision,
+    clearRevisions,
     computeStats,
   };
 

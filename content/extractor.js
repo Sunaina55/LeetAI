@@ -377,6 +377,80 @@
     return { errorOutput, failedTestCase, actualOutput, expectedOutput };
   }
 
+  /**
+   * Reliably detects an explicit "Accepted" submission verdict in LeetCode's result panel.
+   * Never guesses from generic "Accepted" stats text or page loads.
+   */
+  function detectAcceptedSubmission() {
+    if (typeof document === "undefined") return false;
+    const resultEl = document.querySelector('[data-e2e-locator="submission-result"]');
+    if (!resultEl) return false;
+    if (!isElementVisible(resultEl)) return false;
+    const text = String(resultEl.innerText || resultEl.textContent || "").trim();
+    return /^accepted$/i.test(text);
+  }
+
+  /**
+   * Extracts official DSA topic tags for the current problem from __NEXT_DATA__
+   * (matching exact titleSlug) or visible /tag/ links scoped out of sidebars/nav.
+   */
+  function extractTopics(slug) {
+    if (typeof document === "undefined") return [];
+    const out = [];
+    const seen = new Set();
+    const add = (raw) => {
+      const name = String(raw || "").trim();
+      if (!name || name.length > 48) return;
+      const k = name.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(name);
+    };
+
+    if (slug) {
+      const script = document.getElementById("__NEXT_DATA__");
+      if (script && script.textContent) {
+        try {
+          const data = JSON.parse(script.textContent);
+          const stack = [{ node: data, depth: 0 }];
+          const visited = new Set();
+          while (stack.length > 0) {
+            const { node, depth } = stack.pop();
+            if (!node || typeof node !== "object" || depth > 12 || visited.has(node)) continue;
+            visited.add(node);
+            if (
+              node.titleSlug &&
+              String(node.titleSlug).toLowerCase() === slug &&
+              Array.isArray(node.topicTags)
+            ) {
+              for (const tag of node.topicTags) {
+                if (tag && tag.name) add(tag.name);
+              }
+              break;
+            }
+            const vals = Array.isArray(node) ? node : Object.values(node);
+            for (const v of vals) {
+              if (v && typeof v === "object") stack.push({ node: v, depth: depth + 1 });
+            }
+          }
+        } catch (_) {
+          // Ignore malformed __NEXT_DATA__
+        }
+      }
+    }
+
+    if (out.length === 0) {
+      const tagLinks = document.querySelectorAll('a[href^="/tag/"]');
+      for (const a of tagLinks) {
+        if (isExcludedContainer(a) || !isElementVisible(a)) continue;
+        add(a.innerText || a.textContent);
+        if (out.length >= 10) break;
+      }
+    }
+
+    return out.slice(0, 10);
+  }
+
   function extractProblemContext(preferredLanguage) {
     const slug = getSlugFromUrl();
     if (!slug) return null;
@@ -387,6 +461,7 @@
     const detectedLang = extractLanguage();
     const language = detectedLang || preferredLanguage || "C++";
     const { code, isPartial, source: codeSource } = extractCode();
+    const topics = extractTopics(slug);
 
     const missing = [];
     if (!title) missing.push("title");
@@ -399,6 +474,7 @@
       url: typeof location !== "undefined" ? location.href : "",
       title,
       difficulty: difficulty || "",
+      topics,
       description,
       constraints,
       language,
@@ -418,6 +494,8 @@
     isProblemPage,
     slugToTitle,
     extractDifficulty,
+    extractTopics,
+    detectAcceptedSubmission,
     splitDescriptionAndConstraints,
     extractDebugInfo,
     extractProblemContext,

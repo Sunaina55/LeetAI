@@ -7,7 +7,7 @@
   }
 
   const LeetAI = (root.LeetAI = root.LeetAI || {});
-  const { constants, storage, markdown, interviewEngine, extractor, navigation, timer, voice } = LeetAI;
+  const { constants, storage, markdown, interviewEngine, analytics, extractor, navigation, timer, voice } = LeetAI;
   const T = constants.MESSAGE_TYPES;
   const ACTIONS = constants.AI_ACTIONS;
 
@@ -45,6 +45,15 @@
     isOpen: false,
     activeTab: "mentor",
     sessions: [],
+    analyticsData: { problems: {}, activeDays: [] },
+    journalEntries: [],
+    revisions: [],
+    showJournalForm: false,
+    editingJournalId: null,
+    journalDraft: { title: "", topic: "", mistake: "", lesson: "", notes: "" },
+    confirmClearJournal: false,
+    confirmClearRevisions: false,
+    progressView: "home", // home | revisions | interviews
     progressFilter: "all",
     toast: null,
     confirmClearProgress: false,
@@ -56,6 +65,8 @@
   let shadow = null;
   let toastTimer = null;
   let tickInterval = null;
+  let tickCount = 0;
+  let lastAcceptedSlug = "";
   let cancelWaitReady = null;
   let navWatcher = null;
   let lastRetry = null;
@@ -382,11 +393,21 @@
     state.confirmClearChats = false;
     state.confirmClearInterviews = false;
     if (normalized === "progress") {
-      Promise.all([storage.getSessions(), storage.getInterviews()]).then(([sess, ints]) => {
+      state.progressView = "home";
+      Promise.all([
+        storage.getSessions(),
+        storage.getInterviews(),
+        storage.getAnalytics(),
+        storage.getJournalEntries(),
+        storage.getRevisions(),
+      ]).then(([sess, ints, ana, journal, revs]) => {
         state.sessions = sess;
         state.interviewHistory = ints;
-        renderProgress();
-      });
+        state.analyticsData = ana;
+        state.journalEntries = journal;
+        state.revisions = revs;
+        if (state.activeTab === "progress") renderProgress();
+      }).catch(() => {});
     }
     if (normalized === "interview") {
       storage.getInterviews().then((list) => {
@@ -696,6 +717,7 @@
         <div class="context-top">
           <span class="context-title" title="${esc(ctx.title)}">${esc(ctx.title)}</span>
           <div class="btn-row" style="flex-wrap:nowrap">
+            <button type="button" class="btn btn-ghost btn-sm ${isCurrentProblemRevised() ? "btn-rev-active" : ""}" id="btn-toggle-revision" title="${isCurrentProblemRevised() ? "Saved for revision (click to remove)" : "Mark problem for revision"}">${isCurrentProblemRevised() ? "&#9733;" : "&#9734;"}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="ctx-refresh" title="Re-read LeetCode page">&#8635;</button>
             <button type="button" class="btn btn-ghost btn-sm" id="ctx-toggle">${state.showContextDrawer ? "Close" : "Edit"}</button>
           </div>
@@ -752,6 +774,37 @@
     if (stopGenBtn) stopGenBtn.addEventListener("click", stopGenerating);
     const stopInlineBtn = qs("#btn-stop-inline");
     if (stopInlineBtn) stopInlineBtn.addEventListener("click", stopGenerating);
+
+    const revBtn = qs("#btn-toggle-revision");
+    if (revBtn) {
+      revBtn.addEventListener("click", async () => {
+        try {
+          if (!state.slug) return;
+          if (isCurrentProblemRevised()) {
+            state.revisions = await storage.deleteRevision(state.slug);
+            showToast("Removed from Revision List.", "info", 1800);
+          } else {
+            const c = getEffectiveContext();
+            const topics =
+              (c.topics && c.topics.length > 0 ? c.topics : null) ||
+              ((state.analyticsData && state.analyticsData.problems && state.analyticsData.problems[state.slug] && state.analyticsData.problems[state.slug].topics) || []);
+            await storage.saveRevision({
+              slug: state.slug,
+              title: c.title || state.slug,
+              url: c.url || `https://leetcode.com/problems/${state.slug}/`,
+              difficulty: c.difficulty || "Unknown",
+              topics,
+              completed: false,
+            });
+            state.revisions = await storage.getRevisions();
+            showToast("Saved to Revision List in Progress.", "success", 2200);
+          }
+          renderMentor();
+        } catch (err) {
+          showToast((err && err.message) || "Could not update Revision List.", "error", 2800);
+        }
+      });
+    }
 
     qs("#ctx-refresh").addEventListener("click", () => {
       refreshExtractedContext(false);
@@ -2166,10 +2219,26 @@
           : `### Feedback Unavailable\n- ${(res && res.error) || "Could not generate report right now. No feedback was fabricated."}`;
         session.reportMarkdown = reportText;
         session.feedbackGenerated = Boolean(okReport);
+        if (okReport && analytics && analytics.extractTopicsFromMarkdown && session.slug) {
+          const recTopics = analytics.extractTopicsFromMarkdown(reportText);
+          if (recTopics.length > 0) {
+            storage.recordProblemTopics(session.slug, recTopics, {
+              title: session.title,
+              difficulty: session.difficulty,
+              language: session.language,
+            }).then((ana) => { if (ana) state.analyticsData = ana; }).catch(() => {});
+          }
+        }
         await persistInterviewSession(session, reason);
         renderInterview();
       },
     });
+  }
+
+  function isCurrentProblemRevised() {
+    if (!state.slug || !Array.isArray(state.revisions)) return false;
+    const key = String(state.slug).toLowerCase();
+    return state.revisions.some((r) => r && String(r.slug).toLowerCase() === key);
   }
 
   function exitInterviewEarly() {
@@ -2177,68 +2246,123 @@
     renderModal();
   }
 
-  // ---------- Progress Tab ----------
+  // ---------- Progress Tab (Simplified Hub + Sub-Views) ----------
+  function exportAllProgressJson() {
+    const exportPayload = {
+      exportedAt: new Date().toISOString(),
+      sessions: state.sessions,
+      interviews: state.interviewHistory,
+      analytics: state.analyticsData,
+      journal: state.journalEntries,
+      revisions: state.revisions,
+    };
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `leetai-progress-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("Exported saved LeetAI data.", "success", 2200);
+  }
+
   function renderProgress() {
     const panel = qs("#panel-progress");
     if (!panel) return;
+    if (state.progressView === "revisions") {
+      renderProgressRevisions(panel);
+      return;
+    }
+    if (state.progressView === "interviews") {
+      renderProgressInterviews(panel);
+      return;
+    }
+    renderProgressHome(panel);
+  }
+
+  function renderProgressHome(panel) {
     const esc = markdown.escapeHTML;
-    const stats = storage.computeStats(state.sessions);
-    const filtered = state.sessions.filter((s) => {
-      if (state.progressFilter === "completed") return s.status === "completed";
-      if (state.progressFilter === "timed_out") return s.status === "timed_out";
-      return true;
+    const metrics = analytics.computeDashboardMetrics({
+      sessions: state.sessions,
+      interviews: state.interviewHistory,
+      analytics: state.analyticsData,
+    });
+    const topicStats = analytics.computeTopicAnalytics({
+      analytics: state.analyticsData,
+      journal: state.journalEntries,
+    });
+    const mistakeSuggestions = analytics.extractMistakeSuggestions({
+      interviews: state.interviewHistory,
+      messages: state.messages,
+      activeContext: getEffectiveContext(),
+      existingJournal: state.journalEntries,
     });
 
-    const maxDiff = Math.max(1, stats.byDifficulty.Easy, stats.byDifficulty.Medium, stats.byDifficulty.Hard);
+    // Evidence-backed Focus Areas — hidden completely when insufficient data exists
+    const focusItems = [];
+    const seenFocus = new Set();
+    for (const t of topicStats) {
+      if (t.status === "needs_focus") {
+        const line = `${t.topic} (${t.problemsCount} problem${t.problemsCount === 1 ? "" : "s"}, ${t.acceptedCount} accepted)`;
+        const key = t.topic.toLowerCase();
+        if (!seenFocus.has(key)) {
+          seenFocus.add(key);
+          focusItems.push(line);
+        }
+      }
+      if (focusItems.length >= 2) break;
+    }
+    for (const sg of mistakeSuggestions) {
+      const cleaned = String(sg.mistake || "").trim();
+      const key = cleaned.toLowerCase().slice(0, 50);
+      if (cleaned && !seenFocus.has(key)) {
+        seenFocus.add(key);
+        focusItems.push(cleaned);
+      }
+      if (focusItems.length >= 4) break;
+    }
 
-    const sessionsHtml = filtered.length
-      ? filtered
-          .slice(0, 40)
-          .map((s) => {
-            const dateStr = new Date(s.completedAt || Date.now()).toLocaleDateString(undefined, {
-              month: "short",
-              day: "numeric",
-            });
-            return `
-              <div class="session-item">
-                <div class="session-top">
-                  <span class="session-title">${esc(s.title)}</span>
-                  <span class="badge ${s.status === "completed" ? "badge-easy" : "badge-hard"}">
-                    ${s.status === "completed" ? "Completed" : "Timed Out"}
-                  </span>
-                </div>
-                <div class="session-meta">
-                  <span class="badge ${diffBadgeClass(s.difficulty)}">${esc(s.difficulty)}</span>
-                  <span>${timer.formatDuration(s.elapsedMs)}</span>
-                  <span>&middot;</span>
-                  <span>${esc(s.language || "C++")}</span>
-                  <span>&middot;</span>
-                  <span>${esc(dateStr)}</span>
-                </div>
-              </div>
-            `;
-          })
-          .join("")
-      : `<div class="empty-state" style="padding:14px 8px"><p>No matching sessions yet. Complete a timed session or interview to track progress.</p></div>`;
+    const focusHtml = focusItems.length
+      ? `<div class="card">
+          <div class="card-title"><span>Focus Areas</span></div>
+          <ul class="focus-list">
+            ${focusItems.map((item) => `<li>${esc(item)}</li>`).join("")}
+          </ul>
+        </div>`
+      : "";
+
+    const maxDiff = Math.max(
+      1,
+      metrics.byDifficulty.Easy,
+      metrics.byDifficulty.Medium,
+      metrics.byDifficulty.Hard,
+    );
+
+    const pendingRevCount = state.revisions.filter((r) => r && !r.completed).length;
+    const resumableCount = state.interviewHistory.filter(
+      (it) => it && (it.status === "paused" || it.status === "active"),
+    ).length;
 
     panel.innerHTML = `
       <div class="panel-scroll">
         <div class="stats-grid">
           <div class="stat-card">
-            <div class="stat-val">${stats.completed}</div>
-            <div class="stat-label">Completed Sessions</div>
+            <div class="stat-val">${metrics.uniqueProblemsPracticed}</div>
+            <div class="stat-label">Problems Practiced</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">${stats.streak}d</div>
-            <div class="stat-label">Active Streak</div>
+            <div class="stat-val">${metrics.solvedProblems}</div>
+            <div class="stat-label">Accepted Solutions</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">${timer.formatMinutesShort(stats.totalElapsedMs)}</div>
-            <div class="stat-label">Total Practice Time</div>
+            <div class="stat-val">${timer.formatMinutesShort(metrics.totalActiveMs)}</div>
+            <div class="stat-label">Active Practice Time</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">${stats.total > 0 ? timer.formatMinutesShort(stats.avgElapsedMs) : "0m"}</div>
-            <div class="stat-label">Avg Session Time</div>
+            <div class="stat-val">${metrics.completedInterviews}</div>
+            <div class="stat-label">Completed Interviews</div>
           </div>
         </div>
 
@@ -2249,154 +2373,238 @@
               (d) => `
                 <div class="bar-row">
                   <span>${d}</span>
-                  <div class="bar-track"><div class="bar-fill ${d.toLowerCase()}" style="width:${(stats.byDifficulty[d] / maxDiff) * 100}%"></div></div>
-                  <span style="text-align:right;font-family:var(--mono)">${stats.byDifficulty[d]}</span>
+                  <div class="bar-track"><div class="bar-fill ${d.toLowerCase()}" style="width:${(metrics.byDifficulty[d] / maxDiff) * 100}%"></div></div>
+                  <span style="text-align:right;font-family:var(--mono)">${metrics.byDifficulty[d]}</span>
                 </div>
               `,
             )
             .join("")}
+          ${metrics.byDifficulty.Unknown > 0 ? `<div class="field-hint" style="margin-top:4px">${metrics.byDifficulty.Unknown} practiced problem${metrics.byDifficulty.Unknown === 1 ? "" : "s"} with unknown difficulty.</div>` : ""}
         </div>
 
-        <div class="card">
-          <div class="card-title">
-            <span>Interview History (${state.interviewHistory.length})</span>
-            <button type="button" class="btn btn-danger btn-sm" id="prog-int-clear" ${state.interviewHistory.length === 0 ? "disabled" : ""}>
-              ${state.confirmClearInterviews ? "Confirm?" : "Clear All"}
-            </button>
-          </div>
-          ${
-            state.interviewHistory.length
-              ? state.interviewHistory
-                  .slice(0, 30)
-                  .map((item) => {
-                    const isOpen = state.expandedInterviewId === item.id;
-                    const viewMode = state.historyViewMode[item.id] || (item.transcriptSaved ? "conversation" : "feedback");
-                    const dateStr = new Date(item.createdAt || Date.now()).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                    });
-                    const isUnfinished = item.status === "paused" || item.status === "active";
-                    return `
-                      <div class="history-item">
-                        <div class="history-head">
-                          <div>
-                            <div class="history-title">${esc(item.title)}</div>
-                            <div class="history-meta">
-                              <span class="badge ${diffBadgeClass(item.difficulty)}">${esc(item.difficulty || "Unknown")}</span>
-                              <span class="badge ${statusBadgeClass(item.status)}">${formatStatusLabel(item.status)}</span>
-                              <span>${esc(item.language || "C++")}</span>
-                              <span>&middot;</span>
-                              <span>${esc(capitalize(item.persona))}</span>
-                              <span>&middot;</span>
-                              <span>${timer.formatDuration(item.elapsedMs)}</span>
-                              <span>&middot;</span>
-                              <span>${esc(dateStr)}</span>
-                            </div>
-                          </div>
-                        </div>
-                        <div class="btn-row" style="margin-top:7px">
-                          <button type="button" class="btn btn-ghost btn-sm" data-hist-conv="${esc(item.id)}">View Conversation</button>
-                          <button type="button" class="btn btn-ghost btn-sm" data-hist-fb="${esc(item.id)}">View Feedback</button>
-                          ${isUnfinished ? `<button type="button" class="btn btn-primary btn-sm" data-hist-resume="${esc(item.id)}">Resume</button>` : ""}
-                          <button type="button" class="btn btn-danger btn-sm" data-hist-del="${esc(item.id)}" aria-label="Delete interview">Delete</button>
-                        </div>
-                        ${
-                          isOpen
-                            ? `<div class="history-detail">
-                                ${
-                                  viewMode === "conversation"
-                                    ? item.transcriptSaved && Array.isArray(item.transcript) && item.transcript.length
-                                      ? `<div class="hist-chat-list">
-                                          ${item.transcript
-                                            .map(
-                                              (t) => `<div class="hist-bubble ${t.role === "user" ? "user" : "assistant"}">
-                                                <div class="hist-bubble-role">${t.role === "user" ? "You" : "Interviewer"}</div>
-                                                <div>${t.role === "user" ? esc(t.content).replace(/\n/g, "<br />") : markdown.renderMarkdown(t.content)}</div>
-                                              </div>`,
-                                            )
-                                            .join("")}
-                                        </div>`
-                                      : `<div class="field-hint">Conversation transcript was not saved for this session. Enable <strong>Save transcript locally</strong> in Interview setup to store and view full chat history.</div>`
-                                    : `<div class="md-body">${markdown.renderMarkdown(item.summaryMarkdown || "No feedback report generated yet.")}</div>`
-                                }
-                              </div>`
-                            : ""
-                        }
-                      </div>
-                    `;
-                  })
-                  .join("")
-              : `<div class="empty-state" style="padding:14px 8px"><p>No interviews yet. Start a mock interview in the Interview tab to build your history.</p></div>`
-          }
-        </div>
+        ${focusHtml}
 
-        <div class="card">
-          <div class="card-title">
-            <span>Recent Sessions (${filtered.length})</span>
-            <div class="btn-row">
-              <button type="button" class="btn btn-ghost btn-sm" id="prog-export" ${state.sessions.length === 0 ? "disabled" : ""}>Export</button>
-              <button type="button" class="btn btn-danger btn-sm" id="prog-clear" ${state.sessions.length === 0 ? "disabled" : ""}>
-                ${state.confirmClearProgress ? "Confirm?" : "Clear"}
-              </button>
-            </div>
+        <button type="button" class="nav-card" id="prog-open-revisions">
+          <div>
+            <div class="nav-card-title">Revision List</div>
+            <div class="nav-card-sub">${state.revisions.length === 0 ? "Bookmark problems with ★ in Mentor" : `${pendingRevCount} pending · ${state.revisions.length} saved`}</div>
           </div>
-
-          <div class="chip-row" style="margin-bottom:9px">
-            ${[
-              ["all", "All"],
-              ["completed", "Completed"],
-              ["timed_out", "Timed Out"],
-            ]
-              .map(
-                ([k, lbl]) =>
-                  `<button type="button" class="chip" data-filter="${k}" style="${
-                    state.progressFilter === k
-                      ? "border-color:var(--accent);color:var(--accent-bright);background:var(--accent-dim)"
-                      : ""
-                  }">${lbl}</button>`,
-              )
-              .join("")}
+          <div class="nav-card-right">
+            <span class="badge">${state.revisions.length}</span>
+            <span aria-hidden="true">&#8250;</span>
           </div>
+        </button>
 
-          ${sessionsHtml}
-        </div>
+        <button type="button" class="nav-card" id="prog-open-interviews">
+          <div>
+            <div class="nav-card-title">Interview History</div>
+            <div class="nav-card-sub">${state.interviewHistory.length === 0 ? "No mock interviews recorded yet" : resumableCount > 0 ? `${resumableCount} resumable · ${state.interviewHistory.length} total` : `${state.interviewHistory.length} saved interview${state.interviewHistory.length === 1 ? "" : "s"}`}</div>
+          </div>
+          <div class="nav-card-right">
+            <span class="badge">${state.interviewHistory.length}</span>
+            <span aria-hidden="true">&#8250;</span>
+          </div>
+        </button>
       </div>
     `;
 
-    panel.querySelectorAll("[data-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.progressFilter = btn.dataset.filter;
+    const openRevs = qs("#prog-open-revisions");
+    if (openRevs) {
+      openRevs.addEventListener("click", () => {
+        state.progressView = "revisions";
+        state.confirmClearRevisions = false;
         renderProgress();
       });
-    });
-
-    qs("#prog-export").addEventListener("click", () => {
-      const blob = new Blob([JSON.stringify(state.sessions, null, 2)], {
-        type: "application/json",
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `leetai-progress-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast("Exported session history JSON.", "success", 2400);
-    });
-
-    qs("#prog-clear").addEventListener("click", async () => {
-      if (!state.confirmClearProgress) {
-        state.confirmClearProgress = true;
+    }
+    const openInts = qs("#prog-open-interviews");
+    if (openInts) {
+      openInts.addEventListener("click", () => {
+        state.progressView = "interviews";
+        state.confirmClearInterviews = false;
         renderProgress();
-        return;
-      }
-      await storage.clearSessions();
-      state.sessions = [];
-      state.confirmClearProgress = false;
-      showToast("Progress history cleared.", "info", 2200);
-      renderProgress();
-    });
+      });
+    }
+  }
 
-    // Interview History controls
+  function renderProgressRevisions(panel) {
+    const esc = markdown.escapeHTML;
+    const revListHtml = state.revisions.length
+      ? state.revisions
+          .slice(0, 50)
+          .map(
+            (r) => `<div class="rev-item ${r.completed ? "completed" : ""}">
+              <div class="rev-head">
+                <div>
+                  <div class="rev-title">${esc(r.title)}</div>
+                  <div class="history-meta">
+                    <span class="badge ${diffBadgeClass(r.difficulty)}">${esc(r.difficulty || "Unknown")}</span>
+                    ${r.completed ? `<span class="badge badge-easy">Revised</span>` : `<span class="badge badge-medium">Pending</span>`}
+                    ${(r.topics || []).slice(0, 3).map((t) => `<span>${esc(t)}</span>`).join(" &middot; ")}
+                  </div>
+                </div>
+                <div class="btn-row" style="flex-wrap:nowrap">
+                  <a class="btn btn-ghost btn-sm" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="Open on LeetCode">Open &#8599;</a>
+                  <button type="button" class="btn btn-ghost btn-sm" data-rev-toggle="${esc(r.slug)}">${r.completed ? "Undo" : "Done"}</button>
+                  <button type="button" class="btn btn-danger btn-sm" data-rev-del="${esc(r.slug)}" aria-label="Remove revision">&times;</button>
+                </div>
+              </div>
+              ${r.notes ? `<div class="rev-note">${esc(r.notes)}</div>` : ""}
+            </div>`,
+          )
+          .join("")
+      : `<div class="empty-state" style="padding:18px 10px"><p>No problems saved for revision yet. Click the star (&#9734;) next to any problem title in Mentor to bookmark it.</p></div>`;
+
+    panel.innerHTML = `
+      <div class="panel-scroll">
+        <div class="subview-head">
+          <div class="subview-title">
+            <button type="button" class="int-icon-btn" id="prog-back-btn" aria-label="Back to Progress" title="Back">${backArrowSvg()}</button>
+            <span>Revision List (${state.revisions.length})</span>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" id="rev-clear" ${state.revisions.length === 0 ? "disabled" : ""}>${state.confirmClearRevisions ? "Confirm?" : "Clear All"}</button>
+        </div>
+        ${revListHtml}
+      </div>
+    `;
+
+    const backBtn = qs("#prog-back-btn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        state.progressView = "home";
+        state.confirmClearRevisions = false;
+        renderProgress();
+      });
+    }
+    panel.querySelectorAll("[data-rev-toggle]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          state.revisions = await storage.toggleRevisionCompleted(btn.dataset.revToggle);
+          renderProgress();
+        } catch (err) {
+          showToast((err && err.message) || "Could not update revision status.", "error", 2500);
+        }
+      });
+    });
+    panel.querySelectorAll("[data-rev-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          state.revisions = await storage.deleteRevision(btn.dataset.revDel);
+          showToast("Removed from Revision List.", "info", 1800);
+          renderProgress();
+        } catch (err) {
+          showToast((err && err.message) || "Could not remove revision.", "error", 2500);
+        }
+      });
+    });
+    const revClearBtn = qs("#rev-clear");
+    if (revClearBtn) {
+      revClearBtn.addEventListener("click", async () => {
+        if (!state.confirmClearRevisions) {
+          state.confirmClearRevisions = true;
+          renderProgress();
+          return;
+        }
+        await storage.clearRevisions();
+        state.revisions = [];
+        state.confirmClearRevisions = false;
+        showToast("Revision List cleared.", "info", 1800);
+        renderProgress();
+      });
+    }
+  }
+
+  function renderProgressInterviews(panel) {
+    const esc = markdown.escapeHTML;
+    const listHtml = state.interviewHistory.length
+      ? state.interviewHistory
+          .slice(0, 50)
+          .map((item) => {
+            const isOpen = state.expandedInterviewId === item.id;
+            const viewMode = state.historyViewMode[item.id] || (item.transcriptSaved ? "conversation" : "feedback");
+            const dateStr = new Date(item.createdAt || Date.now()).toLocaleDateString(undefined, {
+              month: "short",
+              day: "numeric",
+            });
+            const isUnfinished = item.status === "paused" || item.status === "active";
+            return `
+              <div class="history-item">
+                <div class="history-head">
+                  <div>
+                    <div class="history-title">${esc(item.title)}</div>
+                    <div class="history-meta">
+                      <span class="badge ${diffBadgeClass(item.difficulty)}">${esc(item.difficulty || "Unknown")}</span>
+                      <span class="badge ${statusBadgeClass(item.status)}">${formatStatusLabel(item.status)}</span>
+                      <span>${esc(item.language || "C++")}</span>
+                      <span>&middot;</span>
+                      <span>${esc(capitalize(item.persona))}</span>
+                      <span>&middot;</span>
+                      <span>${timer.formatDuration(item.elapsedMs)}</span>
+                      <span>&middot;</span>
+                      <span>${esc(dateStr)}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="btn-row" style="margin-top:7px">
+                  <button type="button" class="btn btn-ghost btn-sm" data-hist-conv="${esc(item.id)}">View Conversation</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-hist-fb="${esc(item.id)}">View Feedback</button>
+                  ${isUnfinished ? `<button type="button" class="btn btn-primary btn-sm" data-hist-resume="${esc(item.id)}">Resume</button>` : ""}
+                  <button type="button" class="btn btn-danger btn-sm" data-hist-del="${esc(item.id)}" aria-label="Delete interview">Delete</button>
+                </div>
+                ${
+                  isOpen
+                    ? `<div class="history-detail">
+                        ${
+                          viewMode === "conversation"
+                            ? item.transcriptSaved && Array.isArray(item.transcript) && item.transcript.length
+                              ? `<div class="hist-chat-list">
+                                  ${item.transcript
+                                    .map(
+                                      (t) => `<div class="hist-bubble ${t.role === "user" ? "user" : "assistant"}">
+                                        <div class="hist-bubble-role">${t.role === "user" ? "You" : "Interviewer"}</div>
+                                        <div>${t.role === "user" ? esc(t.content).replace(/\n/g, "<br />") : markdown.renderMarkdown(t.content)}</div>
+                                      </div>`,
+                                    )
+                                    .join("")}
+                                </div>`
+                              : `<div class="field-hint">Conversation transcript was not saved for this session. Enable <strong>Save transcript locally</strong> in Interview setup to store and view full chat history.</div>`
+                            : `<div class="md-body">${markdown.renderMarkdown(item.summaryMarkdown || "No feedback report generated yet.")}</div>`
+                        }
+                      </div>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="empty-state" style="padding:18px 10px"><p>No interviews yet. Start a mock interview in the Interview tab to build your history.</p></div>`;
+
+    panel.innerHTML = `
+      <div class="panel-scroll">
+        <div class="subview-head">
+          <div class="subview-title">
+            <button type="button" class="int-icon-btn" id="prog-back-btn" aria-label="Back to Progress" title="Back">${backArrowSvg()}</button>
+            <span>Interview History (${state.interviewHistory.length})</span>
+          </div>
+          <div class="btn-row" style="flex-wrap:nowrap">
+            <button type="button" class="btn btn-ghost btn-sm" id="prog-export">Export</button>
+            <button type="button" class="btn btn-danger btn-sm" id="prog-int-clear" ${state.interviewHistory.length === 0 ? "disabled" : ""}>${state.confirmClearInterviews ? "Confirm?" : "Clear All"}</button>
+          </div>
+        </div>
+        ${listHtml}
+      </div>
+    `;
+
+    const backBtn = qs("#prog-back-btn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        state.progressView = "home";
+        state.confirmClearInterviews = false;
+        renderProgress();
+      });
+    }
+    const exportBtn = qs("#prog-export");
+    if (exportBtn) exportBtn.addEventListener("click", exportAllProgressJson);
+
     panel.querySelectorAll("[data-hist-conv]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.dataset.histConv;
@@ -2427,11 +2635,15 @@
 
     panel.querySelectorAll("[data-hist-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const id = btn.dataset.histDel;
-        state.interviewHistory = await storage.deleteInterview(id);
-        if (state.expandedInterviewId === id) state.expandedInterviewId = null;
-        showToast("Interview deleted.", "info", 1800);
-        renderProgress();
+        try {
+          const id = btn.dataset.histDel;
+          state.interviewHistory = await storage.deleteInterview(id);
+          if (state.expandedInterviewId === id) state.expandedInterviewId = null;
+          showToast("Interview deleted.", "info", 1800);
+          renderProgress();
+        } catch (err) {
+          showToast((err && err.message) || "Could not delete interview.", "error", 2500);
+        }
       });
     });
 
@@ -2644,6 +2856,7 @@
               </label>
             </div>
             <div class="btn-row" style="margin-top:8px">
+              <button type="button" class="btn btn-ghost btn-sm" id="set-export-data">Export Data</button>
               <button type="button" class="btn btn-danger btn-sm" id="set-clear-chats">
                 ${state.confirmClearChats ? "Confirm Clear All Chats?" : "Clear Saved Chats"}
               </button>
@@ -2766,6 +2979,9 @@
       showToast("Preferences saved.", "success", 2400);
       renderSettings();
     });
+
+    const setExportBtn = qs("#set-export-data");
+    if (setExportBtn) setExportBtn.addEventListener("click", exportAllProgressJson);
 
     qs("#set-clear-chats").addEventListener("click", async () => {
       if (!state.confirmClearChats) {
@@ -2890,6 +3106,22 @@
 
     if (!res.stopped && typeof opts.onHintSuccess === "function") {
       opts.onHintSuccess(finalText);
+    }
+
+    // Track meaningful AI assistance locally (no extra API call)
+    if (!res.stopped && state.slug && analytics && analytics.ASSISTANCE_ACTIONS.includes(action)) {
+      const c = getEffectiveContext();
+      const extractedTopics =
+        action === ACTIONS.GET_HINT ? analytics.extractTopicsFromMarkdown(finalText) : [];
+      const mergedTopics = analytics.mergeTopics(c.topics || [], extractedTopics);
+      storage.recordAssistance(state.slug, action, {
+        title: c.title,
+        difficulty: c.difficulty,
+        language: c.language,
+        topics: mergedTopics,
+      }).then((ana) => {
+        if (ana) state.analyticsData = ana;
+      }).catch(() => {});
     }
 
     if (opts.copyToClipboard && !res.stopped) {
@@ -3268,6 +3500,27 @@
   function startTickLoop() {
     if (tickInterval) clearInterval(tickInterval);
     tickInterval = setInterval(() => {
+      tickCount++;
+      // Reliable Accepted submission detection (throttled to every 2s, zero extra timers)
+      if (tickCount % 4 === 0 && state.slug && extractor.detectAcceptedSubmission && lastAcceptedSlug !== state.slug) {
+        if (extractor.detectAcceptedSubmission()) {
+          lastAcceptedSlug = state.slug;
+          const c = getEffectiveContext();
+          const elapsed = state.timerState ? timer.getElapsedMs(state.timerState) : 0;
+          storage.recordAcceptedSubmission(state.slug, {
+            title: c.title,
+            difficulty: c.difficulty,
+            language: c.language,
+            topics: c.topics || [],
+            elapsedMs: elapsed,
+          }).then((res) => {
+            if (res && res.data) state.analyticsData = res.data;
+            if (res && res.newlySolved) {
+              showToast("Accepted detected — recorded in Progress!", "success", 3200);
+            }
+          }).catch(() => {});
+        }
+      }
       if (!state.timerState) return;
       if (state.timerState.status === "running" && timer.isTimedOut(state.timerState)) {
         handleTimeoutReached();
@@ -3315,6 +3568,7 @@
     state.voiceError = "";
     state.hintsUsed = 0;
     state.loading = false;
+    lastAcceptedSlug = "";
     updateOpenState();
     renderAll();
 
@@ -3490,6 +3744,9 @@
     state.settings = await storage.getSettings();
     state.sessions = await storage.getSessions();
     state.interviewHistory = await storage.getInterviews();
+    state.analyticsData = await storage.getAnalytics();
+    state.journalEntries = await storage.getJournalEntries();
+    state.revisions = await storage.getRevisions();
     // Always start closed and default to the Mentor tab on load (never auto-restore previous open/tab state)
     state.activeTab = "mentor";
     state.isOpen = false;

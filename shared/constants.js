@@ -284,6 +284,9 @@
     SESSIONS: "leetai_sessions",
     CONVERSATIONS: "leetai_conversations",
     INTERVIEWS: "leetai_interviews",
+    ANALYTICS: "leetai_analytics",
+    JOURNAL: "leetai_journal",
+    REVISIONS: "leetai_revisions",
     HINT_PROGRESS: "leetai_hint_progress",
     ACTIVE_PROBLEM: "leetai_active_problem",
   };
@@ -308,6 +311,8 @@
   const MAX_MESSAGES_PER_PROBLEM = 60;
   const MAX_SESSIONS = 200;
   const MAX_INTERVIEWS = 50;
+  const MAX_JOURNAL_ENTRIES = 200;
+  const MAX_REVISIONS = 200;
 
   LeetAI.constants = {
     PROVIDERS,
@@ -329,6 +334,8 @@
     MAX_MESSAGES_PER_PROBLEM,
     MAX_SESSIONS,
     MAX_INTERVIEWS,
+    MAX_JOURNAL_ENTRIES,
+    MAX_REVISIONS,
   };
 
   if (typeof module !== "undefined" && module.exports) {

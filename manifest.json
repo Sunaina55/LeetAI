@@ -41,6 +41,7 @@
         "shared/storage.js",
         "shared/markdown.js",
         "shared/interview-engine.js",
+        "shared/analytics.js",
         "content/extractor.js",
         "content/navigation.js",
         "content/timer.js",

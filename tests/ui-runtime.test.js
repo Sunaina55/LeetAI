@@ -302,6 +302,7 @@ function createHarness(initialStorage = {}) {
     "shared/storage.js",
     "shared/markdown.js",
     "shared/interview-engine.js",
+    "shared/analytics.js",
     "content/extractor.js",
     "content/navigation.js",
     "content/timer.js",
@@ -406,16 +407,38 @@ describe("Runtime Content Script UI Interactions (Simulated Shadow DOM)", () => 
     await h.tick(50);
     assert.ok(sr.querySelector("#rep-history"), "report view must render");
 
-    // Open Progress tab -> verify Interview History section works
+    // Open Progress tab -> verify simplified overview cards and clickable sub-views
     const progTab = sr.querySelectorAll(".tab-btn").find((b) => b.dataset.tab === "progress");
     progTab.click();
     await h.tick(35);
-    assert.ok(sr.querySelector("#prog-int-clear"), "Interview History section must render in Progress");
+    assert.ok(sr.querySelector("#prog-open-revisions"), "Revision List card must render in Progress");
+    assert.ok(sr.querySelector("#prog-open-interviews"), "Interview History card must render in Progress");
+    assert.equal(sr.querySelector("#mj-new-btn"), null, "Manual Mistake Journal must be removed from Progress");
+    assert.equal(sr.querySelector("#prog-clear"), null, "Recent Sessions must be removed from Progress");
+    assert.equal(sr.querySelector(".assist-grid"), null, "AI Assistance counters must be removed from Progress");
+    assert.equal(sr.querySelectorAll(".stat-card").length, 4, "Progress overview must show exactly 4 summary cards");
 
-    // Open Settings tab -> verify form submit works cleanly with zero null checkbox errors
+    // Open Revision List sub-view and go back
+    sr.querySelector("#prog-open-revisions").click();
+    await h.tick(20);
+    assert.ok(sr.querySelector("#rev-clear"), "Revision List sub-view must render");
+    sr.querySelector("#prog-back-btn").click();
+    await h.tick(20);
+    assert.ok(sr.querySelector("#prog-open-interviews"));
+
+    // Open Interview History sub-view and verify controls
+    sr.querySelector("#prog-open-interviews").click();
+    await h.tick(20);
+    assert.ok(sr.querySelector("#prog-int-clear"), "Interview History sub-view must render Clear All");
+    assert.ok(sr.querySelector("#prog-export"), "Interview History sub-view must render Export");
+    sr.querySelector("#prog-back-btn").click();
+    await h.tick(20);
+
+    // Open Settings tab -> verify export control & form submit work cleanly with zero null checkbox errors
     const setTab = sr.querySelectorAll(".tab-btn").find((b) => b.dataset.tab === "settings");
     setTab.click();
     await h.tick(35);
+    assert.ok(sr.querySelector("#set-export-data"), "Settings must include Export Data control");
     assert.ok(sr.querySelector("#settings-form"), "Settings form must render");
     sr.querySelector("#settings-form").dispatchEvent({ type: "submit" });
     await h.tick(40);
