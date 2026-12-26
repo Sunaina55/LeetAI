@@ -1,4 +1,4 @@
-# LeetAI — AI Coding Mentor & Interview Simulator
+# LeetAI - AI Coding Mentor & Interview Simulator
 
 A **Manifest V3 Chrome extension** that embeds an AI coding mentor, voice-enabled mock interviewer, and progress tracker directly inside LeetCode problem pages — built with zero external build tools, Shadow DOM isolation, and deterministic multi-model routing.
 
@@ -12,6 +12,8 @@ A **Manifest V3 Chrome extension** that embeds an AI coding mentor, voice-enable
 ![Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-1d232a?style=flat-square&logo=googlegemini&logoColor=FFA116)
 ![Groq](https://img.shields.io/badge/LLM%20%2B%20STT-Groq%20%26%20Whisper-1d232a?style=flat-square)
 ![Node Test](https://img.shields.io/badge/Tests-70%2F70%20Passing-2ea043?style=flat-square&logo=nodedotjs&logoColor=white)
+[![License](https://img.shields.io/badge/License-MIT-2ea043?style=flat-square)](LICENSE)
+
 
 ---
 
@@ -42,13 +44,6 @@ A **Manifest V3 Chrome extension** that embeds an AI coding mentor, voice-enable
 - **Clean Overview:** Tracks `Problems Practiced`, `Accepted Solutions` (strict submission verdict detection), `Active Practice Time`, `Completed Interviews`, and Easy/Medium/Hard distribution.
 - **Focus Areas:** Surfaces concise evidence-backed suggestions from code analysis and interview feedback; hidden when data is insufficient.
 - **Compact Sub-Views:** Clickable **Revision List** (paired with the Mentor star bookmark) and **Interview History** (view conversations, feedback, resume, export, and delete).
-
----
-
-## Screenshots / Demo
-
-_Screenshots and a short walkthrough GIF are not yet added to this repository._  
-To preview locally, follow the 3-step unpacked installation below.
 
 ---
 
@@ -106,4 +101,23 @@ node --test tests/core.test.js tests/phase2.test.js tests/latency.test.js tests/
 
 ---
 
-_Not affiliated with or endorsed by LeetCode. Active development lives on branch `leetai-v2` (`main` preserves v1)._
+
+## Contributions & Feedback
+
+Contributions, suggestions, and feedback are always welcome!
+Feel free to open an issue or submit a pull request to help improve LeetAI.
+
+## Contact
+
+**Sakshi | IIT (BHU) Varanasi**
+
+For queries, feedback, or collaboration, feel free to connect:
+
+- [GitHub](https://github.com/Sunaina55)
+- [Email](mailto:sakshi55.dnb@gmail.com)
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+---
